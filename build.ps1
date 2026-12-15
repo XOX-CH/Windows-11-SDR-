@@ -27,32 +27,18 @@ try {
     & rc.exe /nologo /c 65001 /I $src /fo "$obj\app.res" "$src\app.rc"
     if ($LASTEXITCODE -ne 0) { throw "rc failed: $LASTEXITCODE" }
 
-    & cl.exe @common /I $src /Fo"$obj\display_config.obj" "$src\display_config.cpp"
-    if ($LASTEXITCODE -ne 0) { throw "cl display_config failed: $LASTEXITCODE" }
+    $units = @(
+        'display_config', 'main', 'monitor_ddc', 'color_temp', 'night_light', 'ddc_caps', 'sdr_log',
+        'theme', 'ui_text', 'panel', 'menu', 'monitor', 'eye_care', 'startup'
+    )
+    foreach ($unit in $units) {
+        & cl.exe @common /I $src /Fo"$obj\$unit.obj" "$src\$unit.cpp"
+        if ($LASTEXITCODE -ne 0) { throw "cl $unit failed: $LASTEXITCODE" }
+    }
 
-    & cl.exe @common /I $src /Fo"$obj\main.obj" "$src\main.cpp"
-    if ($LASTEXITCODE -ne 0) { throw "cl main failed: $LASTEXITCODE" }
-
-    & cl.exe @common /I $src /Fo"$obj\monitor_ddc.obj" "$src\monitor_ddc.cpp"
-    if ($LASTEXITCODE -ne 0) { throw "cl monitor_ddc failed: $LASTEXITCODE" }
-
-    & cl.exe @common /I $src /Fo"$obj\color_temp.obj" "$src\color_temp.cpp"
-    if ($LASTEXITCODE -ne 0) { throw "cl color_temp failed: $LASTEXITCODE" }
-
-    & cl.exe @common /I $src /Fo"$obj\night_light.obj" "$src\night_light.cpp"
-    if ($LASTEXITCODE -ne 0) { throw "cl night_light failed: $LASTEXITCODE" }
-
-    & cl.exe @common /I $src /Fo"$obj\ddc_caps.obj" "$src\ddc_caps.cpp"
-    if ($LASTEXITCODE -ne 0) { throw "cl ddc_caps failed: $LASTEXITCODE" }
-
-    & cl.exe @common /I $src /Fo"$obj\sdr_log.obj" "$src\sdr_log.cpp"
-    if ($LASTEXITCODE -ne 0) { throw "cl sdr_log failed: $LASTEXITCODE" }
-
+    $objects = @($units | ForEach-Object { "$obj\$_.obj" }) + @("$obj\app.res")
     & link.exe /nologo /LTCG /OPT:REF /OPT:ICF /MACHINE:X64 /SUBSYSTEM:WINDOWS /MANIFEST:NO `
-        /OUT:"$bin\SdrTray.exe" `
-        "$obj\display_config.obj" "$obj\main.obj" "$obj\monitor_ddc.obj" `
-        "$obj\color_temp.obj" "$obj\night_light.obj" "$obj\ddc_caps.obj" "$obj\sdr_log.obj" `
-        "$obj\app.res" `
+        /OUT:"$bin\SdrTray.exe" @objects `
         user32.lib gdi32.lib msimg32.lib shell32.lib advapi32.lib dwmapi.lib shcore.lib ole32.lib dxva2.lib
     if ($LASTEXITCODE -ne 0) { throw "link failed: $LASTEXITCODE" }
 }

@@ -44,6 +44,20 @@
 
 开源发布计划通过 [SignPath Foundation](https://signpath.org/) 提供的免费 OV 级签名：`.github/workflows/build-sign.yml` 会在 GitHub 托管代理上构建并提交签名请求。审批通过后配置仓库 Secret `SIGNPATH_API_TOKEN` 与变量 `SIGNPATH_ORGANIZATION_ID` / `SIGNPATH_PROJECT_SLUG` / `SIGNPATH_SIGNING_POLICY_SLUG` 即可启用；未配置时工作流只产出未签名构建。
 
+## 代码结构
+
+- `src/main.cpp`：程序入口、全局状态与显示器亮度读写
+- `src/app_internal.h`：UI 模块共享的类型、常量与跨模块声明
+- `src/theme.cpp`：设置注册表、配色、字体与亚克力窗口属性
+- `src/ui_text.cpp`：GDI 缓冲、背景模糊、抗锯齿绘制与 DirectWrite 文本渲染
+- `src/panel.cpp`：主面板布局/绘制/动画、托盘图标、热键与主窗口过程
+- `src/menu.cpp`：自绘弹出菜单
+- `src/monitor.cpp`：显示器控制（DDC/CI）面板
+- `src/eye_care.cpp`：护眼模式（色温 Gamma Ramp、夜间模式联动）
+- `src/startup.cpp`：开机自启（计划任务与 Run 键回退）
+- `src/color_temp.*`、`src/night_light.*`、`src/ddc_caps.*`、`src/display_config.*`、`src/monitor_ddc.*`、`src/sdr_log.*`：纯逻辑与系统服务模块
+- `tests/`：单元测试
+
 ## 诊断日志
 
 程序会把关键运行事件写入 `%LOCALAPPDATA%\SdrBrightnessTray\SdrTray.log`（单文件超过 512 KB 自动轮换为 `SdrTray.log.1`），包括启动/退出、亮度写入失败、DDC 读写与还原结果、热键注册失败等。反馈问题时附上该文件即可；设置环境变量 `SDRTRAY_NO_LOG=1` 可关闭日志。
