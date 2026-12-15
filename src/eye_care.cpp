@@ -475,14 +475,14 @@ namespace sdr::app
         {
             g.eyeSwitchVisual = target;
             g.eyeSwitchAnimating = false;
-            KillTimer(g.window, kSwitchTimerId);
+            KickUiAnimations();
             InvalidateUi();
             return;
         }
 
-        g.eyeSwitchAnimStart = GetTickCount64();
+        g.eyeSwitchAnimStart = NowSeconds();
         g.eyeSwitchAnimating = true;
-        SetTimer(g.window, kSwitchTimerId, 8, nullptr);
+        KickUiAnimations();
         InvalidateUi();
     }
 

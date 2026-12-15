@@ -28,22 +28,23 @@ namespace sdr::app
         layout.eyeSwitch = {textX + Px(66), Px(52), textX + Px(98), Px(68)};
 
         layout.warmRow = {pad, Px(82), width - pad, Px(106)};
-        // 数值列与亮度滑条同宽，保证两条滑轨等长
-        layout.warmPercent = {width - pad - Px(48), Px(82), width - pad, Px(106)};
-        layout.warmTrack = {textX, Px(92), layout.warmPercent.left - Px(12), Px(95)};
+        // 数值列与亮度滑条同宽同右边界，保证两条滑轨等长
+        layout.warmPercent = {width - pad - Px(72), Px(82), width - pad, Px(106)};
+        layout.warmTrack = {textX, Px(91), layout.warmPercent.left - Px(12), Px(95)};
         layout.warmHit = {textX - Px(10), Px(82), layout.warmPercent.left, Px(106)};
 
-        layout.sliderRow = {pad, Px(114), width - pad, Px(142)};
-        layout.percent = {width - pad - Px(48), Px(114), width - pad, Px(142)};
+        // 亮度行加高到 36 DIP，容纳 26 DIP 的主数值与 % 单位
+        layout.sliderRow = {pad, Px(112), width - pad, Px(148)};
+        layout.percent = {width - pad - Px(72), Px(112), width - pad, Px(148)};
         const int trackRight = layout.percent.left - Px(12);
-        const int trackCenter = Px(128);
-        layout.track = {textX, trackCenter - Px(2), trackRight, trackCenter + Px(1)};
-        layout.sliderHit = {textX - Px(10), Px(114), trackRight + Px(10), Px(142)};
+        const int trackCenter = Px(130);
+        layout.track = {textX, trackCenter - Px(2), trackRight, trackCenter + Px(2)};
+        layout.sliderHit = {textX - Px(10), Px(112), trackRight + Px(10), Px(148)};
 
-        layout.caption = {textX, Px(150), width - pad, Px(166)};
+        layout.caption = {textX, Px(158), width - pad, Px(174)};
 
         // 「同步全部」放在说明行右端，和其他内容同一行
-        layout.sync = {width - pad - Px(56), Px(146), width - pad, Px(166)};
+        layout.sync = {width - pad - Px(56), Px(154), width - pad, Px(174)};
         layout.emptyCircle = {width / 2 - Px(16), Px(38), width / 2 + Px(16), Px(70)};
         layout.emptyButton = {
             (width - Px(108)) / 2,
@@ -121,7 +122,338 @@ namespace sdr::app
     }
 
 
-    void DrawSwitch(HDC dc, const RECT& rect, float progress, bool hover, bool maskMode)
+    float PartTarget(int part)
+    {
+        if (part == PartNone)
+        {
+            return 0.0f;
+        }
+        if (g.hoverPart == part)
+        {
+            return 1.0f;
+        }
+        if (g.dragging && g.dragPart == part)
+        {
+            return 1.0f;
+        }
+        if (g.keyboardFocusVisible && g.focusPart == part && GetFocus() == g.window)
+        {
+            return 0.85f;
+        }
+        return 0.0f;
+    }
+
+
+    double NowSeconds()
+    {
+        static const double ticksToSeconds = []()
+        {
+            LARGE_INTEGER frequency{};
+            QueryPerformanceFrequency(&frequency);
+            return frequency.QuadPart > 0 ? 1.0 / static_cast<double>(frequency.QuadPart) : 0.0;
+        }();
+        LARGE_INTEGER counter{};
+        QueryPerformanceCounter(&counter);
+        return static_cast<double>(counter.QuadPart) * ticksToSeconds;
+    }
+
+
+    bool HasActiveUiAnimations()
+    {
+        if (menu.draggingSlider)
+        {
+            return true;
+        }
+        for (int part = 1; part <= PartWarmth; ++part)
+        {
+            if (std::fabs(g.partVisual[part] - PartTarget(part)) > 0.0008f)
+            {
+                return true;
+            }
+        }
+        if (g.toastVisible || g.toastVisual > 0.001f)
+        {
+            return true;
+        }
+        if (g.transparencyRepaintPending)
+        {
+            return true;
+        }
+        if (g.eyeSwitchAnimating)
+        {
+            return true;
+        }
+        if (menu.sliding)
+        {
+            return true;
+        }
+        if (monitorPanel.window && monitorPanel.shown &&
+            (monitorPanel.sliding || monitorPanel.reading))
+        {
+            return true;
+        }
+        return false;
+    }
+
+
+    void KickUiAnimations()
+    {
+        if (!g.window)
+        {
+            return;
+        }
+        const bool active = HasActiveUiAnimations();
+        const bool wasActive = g.uiFrameActive.exchange(active);
+        if (active && !wasActive)
+        {
+            g.uiFrameLastTime = 0.0;
+        }
+        if (active && g.uiFrameWake)
+        {
+            SetEvent(g.uiFrameWake);
+        }
+    }
+
+
+    void UpdatePartAnimations()
+    {
+        KickUiAnimations();
+    }
+
+
+    void StepUiAnimations()
+    {
+        const double now = NowSeconds();
+        double dt = g.uiFrameLastTime > 0.0 ? now - g.uiFrameLastTime : 0.016;
+        dt = std::clamp(dt, 0.001, 0.04);
+        g.uiFrameLastTime = now;
+
+        bool mainDirty = false;
+
+        // 透明度变化：同一帧内强制重绘所有可见表面，保证主面板 / 菜单 / DDC 面板同步且无排队延迟。
+        if (g.transparencyRepaintPending)
+        {
+            g.transparencyRepaintPending = false;
+            if (g.window && IsWindowVisible(g.window))
+            {
+                g.transparencyOnlyDirty = true;
+                InvalidateRect(g.window, nullptr, FALSE);
+                UpdateWindow(g.window);
+            }
+            if (menu.window && IsWindowVisible(menu.window))
+            {
+                menu.transparencyOnlyDirty = true;
+                InvalidateRect(menu.window, nullptr, FALSE);
+                UpdateWindow(menu.window);
+            }
+            if (monitorPanel.window && IsWindowVisible(monitorPanel.window))
+            {
+                monitorPanel.transparencyOnlyDirty = true;
+                InvalidateRect(monitorPanel.window, nullptr, FALSE);
+                UpdateWindow(monitorPanel.window);
+            }
+        }
+
+        // 悬停/按压过渡：线性 120ms，与刷新率无关（160Hz 下约 19 帧）。
+        const float hoverStep = static_cast<float>(dt / 0.12);
+        for (int part = 1; part <= PartWarmth; ++part)
+        {
+            const float target = PartTarget(part);
+            float& value = g.partVisual[part];
+            const float difference = target - value;
+            if (std::fabs(difference) > 0.0005f)
+            {
+                if (std::fabs(difference) <= hoverStep)
+                {
+                    value = target;
+                }
+                else
+                {
+                    value += difference > 0.0f ? hoverStep : -hoverStep;
+                }
+                mainDirty = true;
+            }
+            else
+            {
+                value = target;
+            }
+        }
+
+        // 护眼开关：160ms ease-out cubic。
+        if (g.eyeSwitchAnimating)
+        {
+            const double elapsedMs = (now - g.eyeSwitchAnimStart) * 1000.0;
+            const double t = std::min(1.0, elapsedMs / kSwitchAnimMs);
+            const double eased = 1.0 - std::pow(1.0 - t, 3.0);
+            g.eyeSwitchVisual = static_cast<float>(
+                g.eyeSwitchAnimFrom + (g.eyeSwitchAnimTo - g.eyeSwitchAnimFrom) * eased);
+            if (t >= 1.0)
+            {
+                g.eyeSwitchVisual = g.eyeSwitchAnimTo;
+                g.eyeSwitchAnimating = false;
+            }
+            mainDirty = true;
+        }
+
+        // Toast：160ms 上滑淡入 / 2.6s 停留 / 180ms 淡出。
+        if (g.toastVisible)
+        {
+            const double elapsed = now - g.toastShownAt;
+            const double appear = std::clamp(elapsed / 0.16, 0.0, 1.0);
+            const double appearEased = 1.0 - std::pow(1.0 - appear, 3.0);
+            const double fade = std::clamp(
+                (elapsed - static_cast<double>(kToastVisibleMs) / 1000.0) / 0.18, 0.0, 1.0);
+            g.toastVisual = static_cast<float>(appearEased * (1.0 - fade));
+            if (fade >= 1.0)
+            {
+                g.toastVisible = false;
+                g.toastVisual = 0.0f;
+            }
+            mainDirty = true;
+        }
+
+        // 菜单滑入：140ms ease-out cubic。
+        if (menu.sliding && menu.window)
+        {
+            if (!IsWindowVisible(menu.window))
+            {
+                menu.sliding = false;
+            }
+            else
+            {
+                const double elapsedMs = (now - menu.slideStart) * 1000.0;
+                const double t = std::min(1.0, elapsedMs / kMenuSlideMs);
+                const double eased = 1.0 - std::pow(1.0 - t, 3.0);
+                const int offset = static_cast<int>(
+                    std::lround(menu.slideFrom * (1.0 - eased)));
+                SetWindowPos(
+                    menu.window,
+                    nullptr,
+                    menu.target.left,
+                    menu.target.top + offset,
+                    menu.target.right - menu.target.left,
+                    menu.target.bottom - menu.target.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+                if (t >= 1.0)
+                {
+                    menu.sliding = false;
+                }
+            }
+        }
+
+        // DDC 面板滑入 + 读取转圈。
+        if (monitorPanel.window && monitorPanel.shown)
+        {
+            if (monitorPanel.sliding)
+            {
+                const double elapsedMs = (now - monitorPanel.slideStart) * 1000.0;
+                const double t = std::min(1.0, elapsedMs / kMonitorOpenAnimMs);
+                const double eased = 1.0 - std::pow(1.0 - t, 3.0);
+                const int offset = static_cast<int>(
+                    std::lround((1.0 - eased) * monitorPanel.slideFromOffset));
+                SetWindowPos(
+                    monitorPanel.window,
+                    HWND_TOPMOST,
+                    monitorPanel.slideTarget.left,
+                    monitorPanel.slideTarget.top + offset,
+                    monitorPanel.slideTarget.right - monitorPanel.slideTarget.left,
+                    monitorPanel.slideTarget.bottom - monitorPanel.slideTarget.top,
+                    SWP_NOACTIVATE);
+                if (t >= 1.0)
+                {
+                    monitorPanel.sliding = false;
+                }
+            }
+            if (monitorPanel.reading)
+            {
+                monitorPanel.sceneDirty = true;
+                InvalidateRect(monitorPanel.window, nullptr, FALSE);
+            }
+        }
+
+        if (mainDirty)
+        {
+            InvalidateUi();
+        }
+
+        g.uiFrameActive.store(HasActiveUiAnimations());
+    }
+
+
+    void UiFrameThreadLoop()
+    {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        HANDLE wake = g.uiFrameWake;
+        for (;;)
+        {
+            WaitForSingleObject(wake, INFINITE);
+            if (g.uiFrameStop.load())
+            {
+                break;
+            }
+            while (g.uiFrameActive.load() && !g.uiFrameStop.load())
+            {
+                if (g.window && !g.uiFramePosted.exchange(true))
+                {
+                    PostMessageW(g.window, kUiFrameMessage, 0, 0);
+                }
+                // 等下一个合成帧：帧率等于显示器刷新率（本机实测 160Hz / 6.25ms）。
+                DwmFlush();
+            }
+        }
+    }
+
+
+    void StartUiFrameThread()
+    {
+        if (g.uiFrameThread.joinable())
+        {
+            return;
+        }
+        if (!g.uiFrameWake)
+        {
+            g.uiFrameWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        }
+        g.uiFrameStop.store(false);
+        g.uiFrameActive.store(false);
+        g.uiFramePosted.store(false);
+        g.uiFrameLastTime = 0.0;
+        g.uiFrameThread = std::thread(UiFrameThreadLoop);
+    }
+
+
+    void StopUiFrameThread()
+    {
+        if (!g.uiFrameThread.joinable())
+        {
+            return;
+        }
+        g.uiFrameStop.store(true);
+        g.uiFrameActive.store(false);
+        if (g.uiFrameWake)
+        {
+            SetEvent(g.uiFrameWake);
+        }
+        g.uiFrameThread.join();
+        if (g.uiFrameWake)
+        {
+            CloseHandle(g.uiFrameWake);
+            g.uiFrameWake = nullptr;
+        }
+        g.uiFramePosted.store(false);
+    }
+
+
+    void ShowSettingToast()
+    {
+        g.toastVisible = true;
+        g.toastShownAt = NowSeconds();
+        g.toastVisual = 0.0f;
+        KickUiAnimations();
+    }
+
+
+    void DrawSwitch(HDC dc, const RECT& rect, float progress, float hover, bool maskMode)
     {
         const float t = std::clamp(progress, 0.0f, 1.0f);
         const int tPercent = static_cast<int>(std::lround(t * 100.0f));
@@ -129,9 +461,13 @@ namespace sdr::app
 
         const COLORREF offTrack = BlendColor(g.card, g.track, 55);
         COLORREF trackColor = BlendColor(offTrack, g.accent, tPercent);
-        if (hover)
+        if (hover > 0.01f)
         {
-            trackColor = BlendColor(trackColor, RGB(255, 255, 255), 8);
+            const bool on = t > 0.5f;
+            trackColor = BlendColor(
+                trackColor,
+                on ? g.accentHover : (g.lightTheme ? RGB(0, 0, 0) : RGB(255, 255, 255)),
+                static_cast<int>(std::lround((on ? 45.0f : 10.0f) * std::clamp(hover, 0.0f, 1.0f))));
         }
         const COLORREF borderColor = t > 0.001f
             ? BlendColor(g.border, g.accent, tPercent)
@@ -213,7 +549,8 @@ namespace sdr::app
                 L"请先在 Windows 设置中为显示器开启 HDR",
                 DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
 
-            const COLORREF buttonFill = g.hoverPart == PartEmptySettings ? g.cardHover : g.card;
+            const float emptyHover = std::clamp(g.partVisual[PartEmptySettings], 0.0f, 1.0f);
+            const COLORREF buttonFill = BlendColor(g.card, g.cardHover, static_cast<int>(std::lround(emptyHover * 100.0f)));
             RoundFill(dc, layout.emptyButton, Px(5), UiColor(buttonFill, maskMode), UiColor(g.cardBorder, maskMode));
             RECT emptyButtonText = layout.emptyButton;
             DrawTextIn(dc, emptyButtonText, g.fontBody, UiColor(g.textPrimary, maskMode), L"打开显示设置", DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -232,16 +569,15 @@ namespace sdr::app
         }
 
         const bool multiple = g.displays.size() > 1;
-        const bool displayActive =
-            multiple && (g.hoverPart == PartDisplay ||
-                         (g.keyboardFocusVisible && g.focusPart == PartDisplay));
+        const float displayHover = multiple ? std::clamp(g.partVisual[PartDisplay], 0.0f, 1.0f) : 0.0f;
 
         // 不再给这一行套边框卡片：它只是一行信息，悬停时才出现底色（多屏时可点）。
-        if (displayActive)
+        if (displayHover > 0.01f)
         {
             RECT hover = layout.displayRow;
             InflateRect(&hover, Px(4), 0);
-            RoundFill(dc, hover, Px(4), UiColor(g.hoverBackground, maskMode), UiColor(g.hoverBackground, maskMode));
+            const COLORREF hoverFill = BlendColor(g.surface, g.hoverBackground, static_cast<int>(std::lround(displayHover * 100.0f)));
+            RoundFill(dc, hover, Px(4), UiColor(hoverFill, maskMode), UiColor(hoverFill, maskMode));
         }
 
         RECT monitorIcon{layout.padX, layout.displayRow.top, layout.padX + Px(24), layout.displayRow.bottom};
@@ -287,7 +623,7 @@ namespace sdr::app
         RECT brightnessIcon{layout.padX, layout.sliderRow.top, layout.padX + Px(24), layout.sliderRow.bottom};
         DrawTextIn(dc, brightnessIcon, g.iconBrightness, UiColor(g.textSecondary, maskMode), L"\xE706", DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        RoundFill(dc, layout.track, Px(2), UiColor(g.track, maskMode), UiColor(g.track, maskMode));
+        RoundFill(dc, layout.track, Px(2), UiColor(g.sliderTrack, maskMode), UiColor(g.sliderTrack, maskMode));
 
         const int trackWidth = layout.track.right - layout.track.left;
         const float visualPercent = std::clamp(g.sliderVisualPercent, 0.0f, 100.0f);
@@ -299,14 +635,20 @@ namespace sdr::app
         {
             const int saved = SaveDC(dc);
             IntersectClipRect(dc, layout.track.left - Px(4), layout.track.top - Px(4), thumbCenterX, layout.track.bottom + Px(4));
-            RoundFill(dc, layout.track, Px(2), UiColor(g.accent, maskMode), UiColor(g.accent, maskMode));
+            RoundFill(dc, layout.track, Px(2), UiColor(g.accentSoft, maskMode), UiColor(g.accentSoft, maskMode));
             RestoreDC(dc, saved);
         }
 
-        const bool activeThumb = g.dragging || g.hoverPart == PartSlider;
-        const int thumbRadius = activeThumb ? Px(9) : Px(8);
+        const float sliderHover = std::clamp(g.partVisual[PartSlider], 0.0f, 1.0f);
+        const int thumbRadius = Px(8) + static_cast<int>(std::lround(sliderHover * Px(1))) +
+            ((g.dragging && g.dragPart == PartSlider) ? Px(1) : 0);
+        if (sliderHover > 0.02f)
+        {
+            const COLORREF halo = BlendColor(g.surface, g.accent, static_cast<int>(std::lround(16.0f * sliderHover)));
+            CircleFillAA(dc, thumbCenterX, thumbCenterY, thumbRadius + Px(4), UiColor(halo, maskMode));
+        }
+        // 圆球纯强调色单色，和填充轨（accentSoft）形成对比。
         CircleFillAA(dc, thumbCenterX, thumbCenterY, thumbRadius, UiColor(g.accent, maskMode));
-        CircleFillAA(dc, thumbCenterX, thumbCenterY, Px(2), UiColor(g.surface, maskMode));
 
         if (g.keyboardFocusVisible && g.focusPart == PartSlider && GetFocus() == g.window)
         {
@@ -315,16 +657,30 @@ namespace sdr::app
 
         wchar_t percentText[16]{};
         swprintf_s(percentText, L"%d", g.percent);
+        const int unitWidth = TextWidth(dc, g.fontCaption, L"%");
+        RECT percentValueRect = layout.percent;
+        percentValueRect.right -= unitWidth + Px(3);
         DrawTextIn(
             dc,
-            layout.percent,
+            percentValueRect,
             g.fontPercent,
             UiColor(g.textPrimary, maskMode),
             percentText,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RECT percentUnitRect{
+            layout.percent.right - unitWidth,
+            layout.percent.top + Px(8),
+            layout.percent.right,
+            layout.percent.bottom};
+        DrawTextIn(
+            dc,
+            percentUnitRect,
+            g.fontCaption,
+            UiColor(g.textSecondary, maskMode),
+            L"%",
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         // 护眼模式：只有右侧开关本身可点、可悬停，整行不参与交互
-        const bool eyeHover = g.hoverPart == PartEye;
 
         RECT eyeLabel{
             layout.textX,
@@ -339,7 +695,7 @@ namespace sdr::app
             L"护眼模式",
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        DrawSwitch(dc, layout.eyeSwitch, g.eyeSwitchVisual, eyeHover, maskMode);
+        DrawSwitch(dc, layout.eyeSwitch, g.eyeSwitchVisual, g.partVisual[PartEye], maskMode);
         DrawFocusOutline(dc, layout.eyeSwitch, PartEye, Px(8));
 
         // 护眼图标与暖色滑块同排对齐（和亮度滑块的太阳图标同一栅格）
@@ -358,8 +714,8 @@ namespace sdr::app
 
         // 暖色强度：关闭时整行降级，且不响应鼠标
         const COLORREF warmTrackColor = g.eyeCare
-            ? g.track
-            : BlendColor(g.track, g.surface, 55);
+            ? g.sliderTrack
+            : BlendColor(g.sliderTrack, g.surface, 55);
         RoundFill(
             dc,
             layout.warmTrack,
@@ -385,21 +741,28 @@ namespace sdr::app
                 dc,
                 layout.warmTrack,
                 Px(2),
-                UiColor(g.accent, maskMode),
-                UiColor(g.accent, maskMode));
+                UiColor(g.accentSoft, maskMode),
+                UiColor(g.accentSoft, maskMode));
             RestoreDC(dc, saved);
         }
 
-        const bool warmActive =
-            g.eyeCare && ((g.dragging && g.dragPart == PartWarmth) || g.hoverPart == PartWarmth);
-        const int warmThumbRadius = g.eyeCare ? (warmActive ? Px(8) : Px(7)) : Px(6);
+        const float warmHover = g.eyeCare ? std::clamp(g.partVisual[PartWarmth], 0.0f, 1.0f) : 0.0f;
+        const int warmThumbRadius = g.eyeCare
+            ? Px(7) + static_cast<int>(std::lround(warmHover * Px(1))) +
+                  ((g.dragging && g.dragPart == PartWarmth) ? Px(1) : 0)
+            : Px(6);
+        if (warmHover > 0.02f)
+        {
+            const COLORREF halo = BlendColor(g.surface, g.accent, static_cast<int>(std::lround(14.0f * warmHover)));
+            CircleFillAA(dc, warmThumbX, warmCenterY, warmThumbRadius + Px(3), UiColor(halo, maskMode));
+        }
+        // 圆球纯强调色单色，和填充轨（accentSoft）形成对比。
         CircleFillAA(
             dc,
             warmThumbX,
             warmCenterY,
             warmThumbRadius,
             UiColor(g.eyeCare ? g.accent : g.textTertiary, maskMode));
-        CircleFillAA(dc, warmThumbX, warmCenterY, Px(2), UiColor(g.surface, maskMode));
 
         if (g.keyboardFocusVisible && g.focusPart == PartWarmth && GetFocus() == g.window)
         {
@@ -412,17 +775,18 @@ namespace sdr::app
         }
 
         wchar_t warmText[16]{};
-        swprintf_s(warmText, L"%d", warmLevel);
+        const int kelvin = static_cast<int>(std::lround(sdr::color::KelvinForLevel(warmLevel)));
+        swprintf_s(warmText, L"%dK", ((kelvin + 5) / 10) * 10);
         DrawTextIn(
             dc,
             layout.warmPercent,
-            g.fontBody,
-            UiColor(g.eyeCare ? g.textPrimary : g.textTertiary, maskMode),
+            g.fontCaption,
+            UiColor(g.eyeCare ? g.textSecondary : g.textTertiary, maskMode),
             warmText,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         // 护眼与亮度之间的分组分隔线
-        RECT divider{layout.padX, Px(110), width - layout.padX, Px(111)};
+        RECT divider{layout.padX, Px(108), width - layout.padX, Px(109)};
         FillSolid(dc, divider, UiColor(g.border, maskMode));
 
         RECT captionRect = layout.caption;
@@ -431,17 +795,8 @@ namespace sdr::app
             captionRect.right = layout.sync.left - Px(8);
         }
 
-        if (g.settingError)
-        {
-            DrawTextIn(
-                dc,
-                captionRect,
-                g.fontCaption,
-                UiColor(g.error, maskMode),
-                L"调整失败，请确认 HDR 仍已开启",
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        }
-        else
+        // Toast 显示期间隐藏说明行，避免文字在形状之后统一刷出时叠在一起。
+        if (g.toastVisual <= 0.01f)
         {
             const int nits = static_cast<int>(std::lround(SdrDisplayService::WhiteLevelToNits(g.whiteLevel)));
             const wchar_t* captionLabel = L"SDR 白点";
@@ -458,16 +813,43 @@ namespace sdr::app
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
 
+        // 写入失败用内嵌 Toast 提示，不再挤占说明行。
+        if (g.toastVisual > 0.01f)
+        {
+            const float toast = std::clamp(g.toastVisual, 0.0f, 1.0f);
+            const int slide = static_cast<int>(std::lround((1.0f - toast) * Px(6)));
+            RECT pill{captionRect.left - Px(6), Px(153) + slide, captionRect.right + Px(6), Px(177) + slide};
+            const COLORREF pillFill = BlendColor(g.surface, g.error, static_cast<int>(std::lround(12.0f * toast)));
+            const COLORREF pillBorder = BlendColor(g.surface, g.error, static_cast<int>(std::lround(42.0f * toast)));
+            RoundFill(dc, pill, Px(6), UiColor(pillFill, maskMode), UiColor(pillBorder, maskMode));
+            RECT iconRect{pill.left + Px(8), pill.top, pill.left + Px(24), pill.bottom};
+            DrawTextIn(
+                dc,
+                iconRect,
+                g.iconSmall,
+                UiColor(g.error, maskMode),
+                L"\xE7BA",
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            RECT toastTextRect{pill.left + Px(26), pill.top, pill.right - Px(8), pill.bottom};
+            DrawTextIn(
+                dc,
+                toastTextRect,
+                g.fontCaption,
+                UiColor(g.error, maskMode),
+                L"调整失败，请确认 HDR 仍已开启",
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+
 
         if (multiple)
         {
-            const bool syncActive = g.hoverPart == PartSync ||
-                                    (g.keyboardFocusVisible && g.focusPart == PartSync);
-            RECT syncHover = layout.sync;
-            InflateRect(&syncHover, Px(4), 0);
-            if (syncActive)
+            const float syncHover = std::clamp(g.partVisual[PartSync], 0.0f, 1.0f);
+            RECT syncRect = layout.sync;
+            InflateRect(&syncRect, Px(4), 0);
+            if (syncHover > 0.01f)
             {
-                RoundFill(dc, syncHover, Px(4), UiColor(g.hoverBackground, maskMode), UiColor(g.hoverBackground, maskMode));
+                const COLORREF fill = BlendColor(g.surface, g.hoverBackground, static_cast<int>(std::lround(syncHover * 100.0f)));
+                RoundFill(dc, syncRect, Px(4), UiColor(fill, maskMode), UiColor(fill, maskMode));
             }
             DrawTextIn(dc, layout.sync, g.fontCaption, UiColor(g.accent, maskMode), L"同步全部",
                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -1184,9 +1566,10 @@ namespace sdr::app
 
         if (!wasVisible)
         {
-            if (g.liveAcrylic)
+            if (g.liveAcrylic || SuppressVisualEffects())
             {
                 DestroyBackdrop();
+                g.backdropReady = false;
             }
             else
             {
@@ -1202,6 +1585,11 @@ namespace sdr::app
         g.keyboardFocusVisible = false;
         g.dragging = false;
         g.settingError = false;
+        std::fill(std::begin(g.partVisual), std::end(g.partVisual), 0.0f);
+        g.toastVisible = false;
+        g.toastVisual = 0.0f;
+        g.uiFrameLastTime = 0.0;
+        KickUiAnimations();
         return true;
     }
 
@@ -1302,7 +1690,6 @@ namespace sdr::app
         g.animating = false;
         g.closing = false;
         KillTimer(g.window, kHideTimerId);
-        KillTimer(g.window, kSwitchTimerId);
         g.eyeSwitchAnimating = false;
         g.eyeSwitchVisual = g.eyeCare ? 1.0f : 0.0f;
         if (g.dragging)
@@ -1507,6 +1894,7 @@ namespace sdr::app
         if (hover != g.hoverPart)
         {
             g.hoverPart = hover;
+            UpdatePartAnimations();
             InvalidateUi();
         }
 
@@ -1528,6 +1916,7 @@ namespace sdr::app
         if (event != NIN_SELECT &&
             event != NIN_KEYSELECT &&
             event != WM_LBUTTONUP &&
+            event != WM_MBUTTONUP &&
             event != WM_RBUTTONUP &&
             event != WM_CONTEXTMENU)
         {
@@ -1549,6 +1938,28 @@ namespace sdr::app
         POINT cursor{};
         GetCursorPos(&cursor);
         g.showAnchor = cursor;
+
+        if (event == WM_MBUTTONUP)
+        {
+            if (!g.hasHdr)
+            {
+                return;
+            }
+            // 中键在 25 / 50 / 75 / 100 四档间循环，并轻弹面板确认。
+            static constexpr int kSteps[] = {25, 50, 75, 100};
+            int next = kSteps[0];
+            for (int step : kSteps)
+            {
+                if (step > g.percent)
+                {
+                    next = step;
+                    break;
+                }
+            }
+            SetInteractivePercent(next, true);
+            FlashFlyout();
+            return;
+        }
 
         if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU)
         {
@@ -1599,6 +2010,7 @@ namespace sdr::app
 
         g.focusPart = parts[index];
         g.keyboardFocusVisible = true;
+        UpdatePartAnimations();
         InvalidateUi();
     }
 
@@ -1741,6 +2153,7 @@ namespace sdr::app
             PerformAction(part);
         }
 
+        UpdatePartAnimations();
         InvalidateUi();
     }
 
@@ -1755,6 +2168,7 @@ namespace sdr::app
             QueueBrightnessWrite(g.percent, 1);
             SaveEyeCareSettings();
             UpdateTrayTooltip();
+            UpdatePartAnimations();
             InvalidateUi();
         }
     }
@@ -1773,6 +2187,19 @@ namespace sdr::app
             steps = delta > 0 ? 1 : -1;
         }
         const bool fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+        // 悬停在暖色滑条上时，滚轮调暖色而不是亮度。
+        POINT cursor{};
+        if (g.eyeCare && GetCursorPos(&cursor))
+        {
+            ScreenToClient(g.window, &cursor);
+            if (HitTest(cursor) == PartWarmth)
+            {
+                SetEyeCareLevel(g.eyeCareLevel + (fine ? 1 : 5) * steps);
+                return;
+            }
+        }
+
         const int step = (fine ? 1 : kWheelStep) * steps;
         SetInteractivePercent(g.percent + step, true);
     }
@@ -1810,14 +2237,14 @@ namespace sdr::app
             {
                 // 缩放动画只改窗口尺寸，画面内容没变；重画一次几百 KB 的
                 // 双份 UI（live 亚克力还要合成）纯属浪费，直接复用后缓冲。
-                if (g.sceneDirty)
+                const bool live =
+                    g.liveAcrylic &&
+                    EnsurePaintBuffer(dc) &&
+                    EnsureMaskBuffer(dc) &&
+                    g.paintBits &&
+                    g.maskBits;
+                if (g.sceneDirty || (g.transparencyOnlyDirty && !(live && g.layersValid)))
                 {
-                    bool live =
-                        g.liveAcrylic &&
-                        EnsurePaintBuffer(dc) &&
-                        EnsureMaskBuffer(dc) &&
-                        g.paintBits &&
-                        g.maskBits;
                     if (live)
                     {
                         const size_t bytes =
@@ -1838,7 +2265,16 @@ namespace sdr::app
                         DrawUi(g.bufferDc, false);
                         MakeSurfaceOpaque();
                     }
+                    g.layersValid = live;
                     g.sceneDirty = false;
+                    g.transparencyOnlyDirty = false;
+                }
+                else if (g.transparencyOnlyDirty)
+                {
+                    // 只有透明度变化：复用已经渲染好的 paint/mask 图层，仅按新 alpha 重新合成。
+                    CompositeLiveSurface(
+                        g.paintBits, g.maskBits, g.bufferBits, g.bufferWidth, g.bufferHeight);
+                    g.transparencyOnlyDirty = false;
                 }
                 RECT client{};
                 GetClientRect(window, &client);
@@ -1874,6 +2310,7 @@ namespace sdr::app
                 KillTimer(window, kHideTimerId);
                 CancelFlyoutClose();
             }
+            UpdatePartAnimations();
             return 0;
 
         case WM_HOTKEY:
@@ -1885,25 +2322,6 @@ namespace sdr::app
             {
                 KillTimer(window, kHideTimerId);
                 PostHideIfInactive();
-            }
-            else if (wParam == kSwitchTimerId)
-            {
-                const ULONGLONG elapsed = GetTickCount64() - g.eyeSwitchAnimStart;
-                const float t = std::min(
-                    1.0f,
-                    static_cast<float>(elapsed) / kSwitchAnimMs);
-                const float eased = 1.0f - std::pow(1.0f - t, 3.0f);
-                g.eyeSwitchVisual =
-                    g.eyeSwitchAnimFrom +
-                    (g.eyeSwitchAnimTo - g.eyeSwitchAnimFrom) * eased;
-
-                if (t >= 1.0f)
-                {
-                    g.eyeSwitchVisual = g.eyeSwitchAnimTo;
-                    g.eyeSwitchAnimating = false;
-                    KillTimer(window, kSwitchTimerId);
-                }
-                InvalidateUi();
             }
             else if (wParam == kEyeCareRefreshTimerId)
             {
@@ -1963,6 +2381,11 @@ namespace sdr::app
             }
             return 0;
 
+        case kUiFrameMessage:
+            g.uiFramePosted.store(false);
+            StepUiAnimations();
+            return 0;
+
         case kAnimFrameMessage:
             g.animFramePosted.store(false);
             if (static_cast<unsigned>(wParam) == g.animGeneration.load())
@@ -1992,6 +2415,7 @@ namespace sdr::app
             if (!g.dragging && g.hoverPart != PartNone)
             {
                 g.hoverPart = PartNone;
+                UpdatePartAnimations();
                 InvalidateUi();
             }
             return 0;
@@ -2041,6 +2465,8 @@ namespace sdr::app
         case WM_GETDLGCODE:
             return DLGC_WANTARROWS | DLGC_WANTTAB | DLGC_WANTCHARS;
 
+        // 系统强调色变化时即时重新匹配（DWM 着色变化与设置变更走同一处理）。
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
         case WM_SETTINGCHANGE:
         {
             const bool oldLightTaskbar = g.lightTaskbar;
@@ -2133,7 +2559,7 @@ namespace sdr::app
             DestroyMonitorFonts();
             if (menu.window)
             {
-                KillTimer(menu.window, kMenuSlideTimerId);
+                menu.sliding = false;
                 DestroyWindow(menu.window);
                 menu.window = nullptr;
             }
@@ -2169,6 +2595,10 @@ namespace sdr::app
             if (g.hasHdr && percent == g.percent && failed != g.settingError)
             {
                 g.settingError = failed;
+                if (failed)
+                {
+                    ShowSettingToast();
+                }
                 InvalidateUi();
             }
             if (!g.isOpen)

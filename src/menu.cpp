@@ -39,21 +39,12 @@ namespace sdr::app
     // 这里限制到约 20Hz，松手时再强制应用最终值。
     void UpdateAcrylicForTransparency(bool force)
     {
-        const ULONGLONG now = GetTickCount64();
-        if (!force && now - g.lastAcrylicApply < 50)
-        {
-            return;
-        }
-        g.lastAcrylicApply = now;
-
-        if (g.window && IsWindowVisible(g.window))
-        {
-            ApplyAcrylicEffect(true);
-        }
-        if (menu.window && IsWindowVisible(menu.window))
-        {
-            ApplyAcrylicEffect(true, menu.window);
-        }
+        (void)force;
+        // 透明度现在完全由内容层 alpha 决定，DWM 亚克力染色是固定值，不再需要重复调用
+        // SetWindowCompositionAttribute（调用过密会触发合成重置、造成主面板反馈延迟）。
+        // 这里只登记一次同步重绘请求，由统一 UI 帧驱动在同一帧重绘所有可见界面。
+        g.transparencyRepaintPending = true;
+        KickUiAnimations();
     }
 
 
@@ -80,22 +71,6 @@ namespace sdr::app
         }
 
         g.transparency = percent;
-        if (persist)
-        {
-            // SaveTransparency 内部会强制应用一次亚克力。
-            SaveTransparency();
-        }
-        else
-        {
-            UpdateAcrylicForTransparency(false);
-        }
-
-        g.sceneDirty = true;
-        if (g.isOpen)
-        {
-            InvalidateRect(g.window, nullptr, FALSE);
-        }
-
         if (menu.shown)
         {
             if (menu.sliderIndex >= 0 &&
@@ -103,8 +78,15 @@ namespace sdr::app
             {
                 menu.items[menu.sliderIndex].sliderValue = percent;
             }
-            menu.sceneDirty = true;
-            InvalidateRect(menu.window, nullptr, FALSE);
+        }
+
+        if (persist)
+        {
+            SaveTransparency();
+        }
+        else
+        {
+            UpdateAcrylicForTransparency(false);
         }
     }
 
@@ -137,6 +119,13 @@ namespace sdr::app
             menu.sceneDirty = true;
             InvalidateRect(menu.window, nullptr, FALSE);
         }
+        if (monitorPanel.window && monitorPanel.shown)
+        {
+            ApplyMonitorWindowAttributes();
+            monitorPanel.liveAcrylic = ApplyAcrylicEffect(true, monitorPanel.window);
+            monitorPanel.sceneDirty = true;
+            InvalidateRect(monitorPanel.window, nullptr, FALSE);
+        }
     }
 
 
@@ -157,6 +146,8 @@ namespace sdr::app
 
     void DestroyMenuLayers()
     {
+        menu.layersValid = false;
+        menu.transparencyOnlyDirty = false;
         if (menu.paintDc)
         {
             if (menu.oldPaintBitmap)
@@ -195,6 +186,8 @@ namespace sdr::app
 
     void DestroyMenuBuffers()
     {
+        menu.layersValid = false;
+        menu.transparencyOnlyDirty = false;
         if (menu.bufferDc)
         {
             if (menu.oldBufferBitmap)
@@ -421,6 +414,76 @@ namespace sdr::app
     }
 
 
+    void DrawMenuSliderRow(HDC dc, size_t index, bool maskMode)
+    {
+        const MenuItem& item = menu.items[index];
+        const RECT row = menu.rows[index];
+        const int width = menu.width;
+
+        RECT labelRect{
+            menu.textX,
+            row.top + MenuDpi(2),
+            width - menu.padX - MenuDpi(4),
+            row.top + MenuDpi(22)};
+        DrawTextCore(
+            dc,
+            labelRect,
+            menu.fonts.body,
+            menu.fonts.gdipBody,
+            UiColor(g.textPrimary, maskMode),
+            item.text.c_str(),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        wchar_t valueText[16]{};
+        swprintf_s(valueText, L"%d%%", std::clamp(item.sliderValue, 0, 100));
+        RECT valueRect = labelRect;
+        DrawTextCore(
+            dc,
+            valueRect,
+            menu.fonts.body,
+            menu.fonts.gdipBody,
+            UiColor(g.textSecondary, maskMode),
+            valueText,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        RoundFill(
+            dc,
+            menu.sliderTrack,
+            MenuDpi(2),
+            UiColor(g.sliderTrack, maskMode),
+            UiColor(g.sliderTrack, maskMode));
+
+        const int trackWidth = menu.sliderTrack.right - menu.sliderTrack.left;
+        const int value = std::clamp(item.sliderValue, 0, 100);
+        const int thumbX = menu.sliderTrack.left + trackWidth * value / 100;
+        const int centerY = (menu.sliderTrack.top + menu.sliderTrack.bottom) / 2;
+
+        if (value > 0)
+        {
+            const int saved = SaveDC(dc);
+            IntersectClipRect(
+                dc,
+                menu.sliderTrack.left - MenuDpi(4),
+                menu.sliderTrack.top - MenuDpi(4),
+                thumbX,
+                menu.sliderTrack.bottom + MenuDpi(4));
+            RoundFill(
+                dc,
+                menu.sliderTrack,
+                MenuDpi(2),
+                UiColor(g.accentSoft, maskMode),
+                UiColor(g.accentSoft, maskMode));
+            RestoreDC(dc, saved);
+        }
+
+        const bool active = menu.draggingSlider ||
+                            menu.hover == static_cast<int>(index);
+        const int thumbRadius = active ? MenuDpi(6) : MenuDpi(5);
+        // 圆球纯强调色单色，与填充轨形成对比。
+        CircleFill(dc, thumbX, centerY, thumbRadius, UiColor(g.accent, maskMode));
+    }
+
+
     void DrawMenu(HDC dc, bool maskMode)
     {
         g.textMaskMode = maskMode;
@@ -487,70 +550,7 @@ namespace sdr::app
 
             if (item.kind == MenuItem::Kind::Slider)
             {
-                RECT labelRect{
-                    menu.textX,
-                    row.top + MenuDpi(2),
-                    width - menu.padX - MenuDpi(4),
-                    row.top + MenuDpi(22)};
-                DrawTextCore(
-                    dc,
-                    labelRect,
-                    menu.fonts.body,
-                    menu.fonts.gdipBody,
-                    UiColor(g.textPrimary, maskMode),
-                    item.text.c_str(),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                wchar_t valueText[16]{};
-                swprintf_s(valueText, L"%d%%", std::clamp(item.sliderValue, 0, 100));
-                RECT valueRect = labelRect;
-                DrawTextCore(
-                    dc,
-                    valueRect,
-                    menu.fonts.body,
-                    menu.fonts.gdipBody,
-                    UiColor(g.textSecondary, maskMode),
-                    valueText,
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                RoundFill(
-                    dc,
-                    menu.sliderTrack,
-                    MenuDpi(2),
-                    UiColor(g.track, maskMode),
-                    UiColor(g.track, maskMode));
-
-                const int trackWidth =
-                    menu.sliderTrack.right - menu.sliderTrack.left;
-                const int value = std::clamp(item.sliderValue, 0, 100);
-                const int thumbX =
-                    menu.sliderTrack.left + trackWidth * value / 100;
-                const int centerY =
-                    (menu.sliderTrack.top + menu.sliderTrack.bottom) / 2;
-
-                if (value > 0)
-                {
-                    const int saved = SaveDC(dc);
-                    IntersectClipRect(
-                        dc,
-                        menu.sliderTrack.left - MenuDpi(4),
-                        menu.sliderTrack.top - MenuDpi(4),
-                        thumbX,
-                        menu.sliderTrack.bottom + MenuDpi(4));
-                    RoundFill(
-                        dc,
-                        menu.sliderTrack,
-                        MenuDpi(2),
-                        UiColor(g.accent, maskMode),
-                        UiColor(g.accent, maskMode));
-                    RestoreDC(dc, saved);
-                }
-
-                const bool active = menu.draggingSlider ||
-                                    menu.hover == static_cast<int>(i);
-                const int thumbRadius = active ? MenuDpi(6) : MenuDpi(5);
-                CircleFill(dc, thumbX, centerY, thumbRadius, UiColor(g.accent, maskMode));
-                CircleFill(dc, thumbX, centerY, MenuDpi(2), UiColor(g.surface, maskMode));
+                DrawMenuSliderRow(dc, i, maskMode);
                 continue;
             }
 
@@ -621,6 +621,59 @@ namespace sdr::app
         SelectObject(dc, oldBrush);
         SelectObject(dc, oldPen);
         FlushMenuText(dc, width, height, maskMode);
+    }
+
+
+    // 透明度拖动快速路径：菜单若只有滑块值变化，只补画滑块行并重新合成，避免整张菜单重绘文字。
+    void PatchMenuTransparencySlider()
+    {
+        if (!menu.liveAcrylic || !menu.paintBits || !menu.maskBits ||
+            menu.paintDc == nullptr || menu.maskDc == nullptr ||
+            menu.sliderIndex < 0 ||
+            menu.sliderIndex >= static_cast<int>(menu.rows.size()) ||
+            menu.sliderIndex >= static_cast<int>(menu.items.size()))
+        {
+            return;
+        }
+
+        const int width = menu.bufferWidth;
+        const int height = menu.bufferHeight;
+        const int stride = (width * 3 + 3) & ~3;
+        const RECT row = menu.rows[menu.sliderIndex];
+        const int top = std::clamp<int>(row.top, 0, height);
+        const int bottom = std::clamp<int>(row.bottom, 0, height);
+        const int insetPx = MenuDpi(1);
+        const int clearLeftBytes = insetPx * 3;
+        const int clearBytes = std::max(0, (width - insetPx * 2) * 3);
+        if (clearBytes > 0)
+        {
+            for (int y = top; y < bottom; ++y)
+            {
+                std::memset(
+                    static_cast<BYTE*>(menu.paintBits) + static_cast<size_t>(y) * stride + clearLeftBytes,
+                    0,
+                    static_cast<size_t>(clearBytes));
+                std::memset(
+                    static_cast<BYTE*>(menu.maskBits) + static_cast<size_t>(y) * stride + clearLeftBytes,
+                    0,
+                    static_cast<size_t>(clearBytes));
+            }
+        }
+
+        auto drawPass = [&](HDC dc, bool maskMode)
+        {
+            g.textMaskMode = maskMode;
+            g.textCmds.clear();
+            const HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+            const HGDIOBJ oldPen = SelectObject(dc, GetStockObject(DC_PEN));
+            SetBkMode(dc, TRANSPARENT);
+            DrawMenuSliderRow(dc, static_cast<size_t>(menu.sliderIndex), maskMode);
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            FlushMenuText(dc, width, height, maskMode);
+        };
+        drawPass(menu.paintDc, false);
+        drawPass(menu.maskDc, true);
     }
 
 
@@ -704,7 +757,7 @@ namespace sdr::app
         }
         menu.shown = false;
         menu.result = result;
-        KillTimer(menu.window, kMenuSlideTimerId);
+        menu.sliding = false;
 
         // 和主面板一致：先沿出场方向滑出，再隐藏，避免“啪”地消失。
         if (SystemAnimationsEnabled() && menu.slideFrom != 0 &&
@@ -831,11 +884,11 @@ namespace sdr::app
                 EnsureMenuBuffers(dc);
                 if (menu.bufferDc)
                 {
-                    if (menu.sceneDirty)
+                    const bool live = menu.liveAcrylic &&
+                                      menu.paintDc && menu.maskDc &&
+                                      menu.paintBits && menu.maskBits;
+                    if (menu.sceneDirty || (menu.transparencyOnlyDirty && !(live && menu.layersValid)))
                     {
-                        const bool live = menu.liveAcrylic &&
-                                          menu.paintDc && menu.maskDc &&
-                                          menu.paintBits && menu.maskBits;
                         if (live)
                         {
                             const size_t bytes =
@@ -861,7 +914,21 @@ namespace sdr::app
                             DrawMenu(menu.bufferDc, false);
                             MakeMenuOpaque();
                         }
+                        menu.layersValid = live;
                         menu.sceneDirty = false;
+                        menu.transparencyOnlyDirty = false;
+                    }
+                    else if (menu.transparencyOnlyDirty)
+                    {
+                        // 仅透明度变化：补画滑块行 + 复用其余图层重新合成。
+                        PatchMenuTransparencySlider();
+                        CompositeLiveSurface(
+                            menu.paintBits,
+                            menu.maskBits,
+                            menu.bufferBits,
+                            menu.bufferWidth,
+                            menu.bufferHeight);
+                        menu.transparencyOnlyDirty = false;
                     }
                     BitBlt(
                         dc,
@@ -1057,28 +1124,8 @@ namespace sdr::app
             return TRUE;
         }
 
+        // 滑入动画由统一 UI 帧驱动（DwmFlush 跟随显示器刷新率）。
         case WM_TIMER:
-            if (wParam == kMenuSlideTimerId)
-            {
-                const ULONGLONG elapsed = GetTickCount64() - menu.slideStart;
-                const double t = std::min(1.0, static_cast<double>(elapsed) / kMenuSlideMs);
-                const double eased = 1.0 - std::pow(1.0 - t, 3.0);
-                const int offset =
-                    static_cast<int>(std::lround(menu.slideFrom * (1.0 - eased)));
-                SetWindowPos(
-                    window,
-                    nullptr,
-                    menu.target.left,
-                    menu.target.top + offset,
-                    menu.target.right - menu.target.left,
-                    menu.target.bottom - menu.target.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE);
-                if (t >= 1.0)
-                {
-                    KillTimer(window, kMenuSlideTimerId);
-                }
-                return 0;
-            }
             break;
 
         case WM_CLOSE:
@@ -1259,7 +1306,7 @@ namespace sdr::app
         {
             menu.slideFrom = 0;
         }
-        menu.slideStart = GetTickCount64();
+        menu.slideStart = NowSeconds();
 
         SetWindowPos(
             menu.window,
@@ -1280,10 +1327,8 @@ namespace sdr::app
         SetForegroundWindow(menu.window);
         SetFocus(menu.window);
         InvalidateRect(menu.window, nullptr, FALSE);
-        if (menu.slideFrom != 0)
-        {
-            SetTimer(menu.window, kMenuSlideTimerId, 8, nullptr);
-        }
+        menu.sliding = menu.slideFrom != 0;
+        KickUiAnimations();
 
         for (;;)
         {
@@ -1306,7 +1351,7 @@ namespace sdr::app
         }
 
         g.menuOpen = false;
-        KillTimer(menu.window, kMenuSlideTimerId);
+        menu.sliding = false;
         ShowWindow(menu.window, SW_HIDE);
         DestroyMenuBuffers();
         DestroyMenuFonts();
@@ -1420,14 +1465,25 @@ namespace sdr::app
         }
 
         items.push_back(MenuItem{MenuItem::Kind::Separator});
-        items.push_back(MenuItem{
-            MenuItem::Kind::Slider,
-            0,
-            L"透明度",
-            nullptr,
-            true,
-            false,
-            g.transparency});
+        if (g.liveAcrylic)
+        {
+            items.push_back(MenuItem{
+                MenuItem::Kind::Slider,
+                0,
+                L"透明度",
+                nullptr,
+                true,
+                false,
+                g.transparency});
+        }
+        else
+        {
+            // 静态快照回退模式下没有可调的内容层透明度，隐藏无效滑条避免误导。
+            items.push_back(MenuItem{
+                MenuItem::Kind::Info,
+                0,
+                L"透明度：当前为静态快照，不适用"});
+        }
         items.push_back(MenuItem{MenuItem::Kind::Separator});
         items.push_back(MenuItem{
             MenuItem::Kind::Action,

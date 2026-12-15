@@ -17,6 +17,8 @@ namespace sdr::app
 
     void DestroyMonitorLayers()
     {
+        monitorPanel.layersValid = false;
+        monitorPanel.transparencyOnlyDirty = false;
         if (monitorPanel.paintDc)
         {
             if (monitorPanel.oldPaintBitmap)
@@ -55,6 +57,8 @@ namespace sdr::app
 
     void DestroyMonitorBuffers()
     {
+        monitorPanel.layersValid = false;
+        monitorPanel.transparencyOnlyDirty = false;
         if (monitorPanel.bufferDc)
         {
             if (monitorPanel.oldBufferBitmap)
@@ -377,7 +381,7 @@ namespace sdr::app
             row.code = code;
             row.controlIndex = index;
             row.text = control->name;
-            row.value = monitorPanel.dragging >= 0 && monitorPanel.dragCode == code
+            row.value = monitorPanel.dragCode == code
                 ? monitorPanel.dragValue
                 : control->value;
             row.maxValue = control->maxValue > 0 ? control->maxValue : 100;
@@ -415,7 +419,7 @@ namespace sdr::app
             row.code = code;
             row.controlIndex = index;
             row.text = control->name;
-            row.value = monitorPanel.dragging >= 0 && monitorPanel.dragCode == code
+            row.value = monitorPanel.dragCode == code
                 ? monitorPanel.dragValue
                 : control->value;
             row.maxValue = control->maxValue > 0 ? control->maxValue : 100;
@@ -451,7 +455,7 @@ namespace sdr::app
             MonitorRow& row = beginRow(MonitorRow::Kind::Choice, Mp(28));
             row.code = code;
             row.controlIndex = index;
-            row.value = monitorPanel.dragging >= 0 && monitorPanel.dragCode == code
+            row.value = monitorPanel.dragCode == code
                 ? monitorPanel.dragValue
                 : control->value;
             row.optionValues = control->allowedValues;
@@ -570,14 +574,18 @@ namespace sdr::app
                 current.left + monitorPanel.width,
                 top + monitorPanel.height};
 
-            SetWindowPos(
-                monitorPanel.window,
-                HWND_TOPMOST,
-                monitorPanel.target.left,
-                monitorPanel.target.top,
-                monitorPanel.width,
-                monitorPanel.height,
-                SWP_NOACTIVATE);
+            monitorPanel.slideTarget = monitorPanel.target;
+            if (!monitorPanel.sliding)
+            {
+                SetWindowPos(
+                    monitorPanel.window,
+                    HWND_TOPMOST,
+                    monitorPanel.target.left,
+                    monitorPanel.target.top,
+                    monitorPanel.width,
+                    monitorPanel.height,
+                    SWP_NOACTIVATE);
+            }
             monitorPanel.sceneDirty = true;
             InvalidateRect(monitorPanel.window, nullptr, FALSE);
         }
@@ -698,6 +706,153 @@ namespace sdr::app
     }
 
 
+    void CommitMonitorWrite(BYTE code, DWORD value)
+    {
+        if (!monitorPanel.shown || code == 0)
+        {
+            return;
+        }
+        const DdcMonitor* monitor = CurrentMonitor();
+        if (!monitor)
+        {
+            return;
+        }
+        const std::wstring key = monitor->key;
+        monitorPanel.dragCode = code;
+        monitorPanel.dragValue = value;
+        monitorPanel.lastSend = 0;
+        monitorPanel.status = L"正在写入…";
+        monitorPanel.statusIsError = false;
+        monitorPanel.sceneDirty = true;
+        g.ddcService.RequestWrite(key, code, value, true, ++monitorPanel.generation);
+        if (monitorPanel.window)
+        {
+            InvalidateRect(monitorPanel.window, nullptr, FALSE);
+        }
+    }
+
+
+    bool IsFocusableMonitorRow(const MonitorRow& row)
+    {
+        if (!row.enabled)
+        {
+            return false;
+        }
+        if (row.kind == MonitorRow::Kind::Slider ||
+            row.kind == MonitorRow::Kind::Choice ||
+            row.kind == MonitorRow::Kind::Button)
+        {
+            return true;
+        }
+        return row.kind == MonitorRow::Kind::Display && row.expandable;
+    }
+
+
+    int NextMonitorFocusRow(int from, int direction, bool wrap)
+    {
+        const int count = static_cast<int>(monitorPanel.rows.size());
+        if (count == 0)
+        {
+            return -1;
+        }
+        int index = from;
+        for (int step = 0; step < count; ++step)
+        {
+            index += direction;
+            if (index < 0 || index >= count)
+            {
+                if (!wrap)
+                {
+                    return -1;
+                }
+                index = (index + count) % count;
+            }
+            if (IsFocusableMonitorRow(monitorPanel.rows[index]))
+            {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+
+    void FocusMonitorRow(int index)
+    {
+        if (index < 0 || index >= static_cast<int>(monitorPanel.rows.size()))
+        {
+            return;
+        }
+        monitorPanel.hover = index;
+        monitorPanel.keyboardNav = true;
+        monitorPanel.sceneDirty = true;
+        if (monitorPanel.window)
+        {
+            InvalidateRect(monitorPanel.window, nullptr, FALSE);
+        }
+    }
+
+
+    void StepMonitorValue(int rowIndex, int delta)
+    {
+        if (rowIndex < 0 || rowIndex >= static_cast<int>(monitorPanel.rows.size()) || delta == 0)
+        {
+            return;
+        }
+        MonitorRow& row = monitorPanel.rows[rowIndex];
+        if (!row.enabled)
+        {
+            return;
+        }
+        if (row.kind == MonitorRow::Kind::Slider)
+        {
+            const long long maximum = row.maxValue > 0 ? static_cast<long long>(row.maxValue) : 100;
+            const long long value = std::clamp<long long>(
+                static_cast<long long>(row.value) + delta, 0, maximum);
+            if (value == static_cast<long long>(row.value))
+            {
+                return;
+            }
+            row.value = static_cast<DWORD>(value);
+            CommitMonitorWrite(row.code, static_cast<DWORD>(value));
+            InvalidateRect(monitorPanel.window, nullptr, FALSE);
+        }
+        else if (row.kind == MonitorRow::Kind::Choice)
+        {
+            const int count = static_cast<int>(row.optionValues.size());
+            if (count <= 0)
+            {
+                return;
+            }
+            int current = 0;
+            for (int i = 0; i < count; ++i)
+            {
+                if (row.optionValues[i] == row.value)
+                {
+                    current = i;
+                    break;
+                }
+            }
+            int next = current;
+            if (delta > 0)
+            {
+                next = (current + 1) % count;
+            }
+            else
+            {
+                next = (current - 1 + count) % count;
+            }
+            if (row.optionValues[next] == row.value)
+            {
+                return;
+            }
+            const DWORD value = row.optionValues[next];
+            row.value = value;
+            CommitMonitorWrite(row.code, value);
+            InvalidateRect(monitorPanel.window, nullptr, FALSE);
+        }
+    }
+
+
     void SendMonitorWrite(bool urgent)
     {
         if (!monitorPanel.shown || monitorPanel.dragCode == 0)
@@ -802,6 +957,15 @@ namespace sdr::app
             const MonitorRow& row = monitorPanel.rows[i];
             const bool hot = static_cast<int>(i) == monitorPanel.hover;
 
+            if (hot && monitorPanel.keyboardNav)
+            {
+                RECT focus = (row.kind == MonitorRow::Kind::Slider && row.hit.right > row.hit.left)
+                    ? row.hit
+                    : row.rect;
+                InflateRect(&focus, Mp(2), Mp(1));
+                RoundStroke(dc, focus, Mp(4), UiColor(g.accent, maskMode));
+            }
+
             if (row.kind == MonitorRow::Kind::Separator)
             {
                 const int y = (row.rect.top + row.rect.bottom) / 2;
@@ -822,18 +986,48 @@ namespace sdr::app
                     row.text.c_str(),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-                const wchar_t* badge = monitorPanel.reading
-                    ? L"读取中…"
-                    : (monitor && monitor->hdr ? L"HDR" : L"DDC");
                 RECT badgeRect{row.rect.right - Mp(90), row.rect.top, row.rect.right, row.rect.bottom};
-                DrawTextCore(
-                    dc,
-                    badgeRect,
-                    monitorPanel.fonts.caption,
-                    monitorPanel.fonts.gdipCaption,
-                    UiColor(monitorPanel.reading ? g.textTertiary : g.accent, maskMode),
-                    badge,
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                if (monitorPanel.reading)
+                {
+                    RECT readingRect = badgeRect;
+                    readingRect.right -= Mp(16);
+                    DrawTextCore(
+                        dc,
+                        readingRect,
+                        monitorPanel.fonts.caption,
+                        monitorPanel.fonts.gdipCaption,
+                        UiColor(g.textTertiary, maskMode),
+                        L"读取中",
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    const int centerX = badgeRect.right - Mp(7);
+                    const int centerY = (badgeRect.top + badgeRect.bottom) / 2;
+                    const int orbit = Mp(5);
+                    // 连续相位，随 160Hz 帧驱动平滑旋转。
+                    const double phase = std::fmod(NowSeconds() * 12.0, 8.0);
+                    for (int dot = 0; dot < 8; ++dot)
+                    {
+                        const float angle = static_cast<float>(dot) * 3.14159265f / 4.0f;
+                        const int x = centerX + static_cast<int>(std::lround(std::cos(angle) * orbit));
+                        const int y = centerY + static_cast<int>(std::lround(std::sin(angle) * orbit));
+                        const double behind = std::fmod(phase - static_cast<double>(dot) + 8.0, 8.0);
+                        const double weight = std::max(0.12, 1.0 - behind / 3.0);
+                        const int strength = static_cast<int>(std::lround(100.0 * weight));
+                        const COLORREF color = BlendColor(g.surface, g.accent, strength);
+                        CircleFillAA(dc, x, y, std::max(1, Mp(1)), UiColor(color, maskMode));
+                    }
+                }
+                else
+                {
+                    const wchar_t* badge = monitor && monitor->hdr ? L"HDR" : L"DDC";
+                    DrawTextCore(
+                        dc,
+                        badgeRect,
+                        monitorPanel.fonts.caption,
+                        monitorPanel.fonts.gdipCaption,
+                        UiColor(g.accent, maskMode),
+                        badge,
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
                 continue;
             }
 
@@ -897,8 +1091,8 @@ namespace sdr::app
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                 const COLORREF trackColor = row.enabled
-                    ? g.track
-                    : BlendColor(g.track, g.surface, 60);
+                    ? g.sliderTrack
+                    : BlendColor(g.sliderTrack, g.surface, 60);
                 RoundFill(
                     dc,
                     row.track,
@@ -926,23 +1120,18 @@ namespace sdr::app
                         dc,
                         row.track,
                         Mp(2),
-                        UiColor(row.enabled ? g.accent : g.textTertiary, maskMode),
-                        UiColor(row.enabled ? g.accent : g.textTertiary, maskMode));
+                        UiColor(row.enabled ? g.accentSoft : g.textTertiary, maskMode),
+                        UiColor(row.enabled ? g.accentSoft : g.textTertiary, maskMode));
                     RestoreDC(dc, saved);
                 }
 
+                // 圆球纯强调色单色，与填充轨（accentSoft）形成对比。
                 CircleFillAA(
                     dc,
                     thumbX,
                     centerY,
                     Mp(6),
                     UiColor(row.enabled ? g.accent : g.textTertiary, maskMode));
-                CircleFillAA(
-                    dc,
-                    thumbX,
-                    centerY,
-                    Mp(2),
-                    UiColor(g.surface, maskMode));
                 continue;
             }
 
@@ -955,7 +1144,7 @@ namespace sdr::app
                     const COLORREF fill = selected ? g.accent : g.card;
                     const COLORREF border = selected ? g.accent : g.cardBorder;
                     const COLORREF text = selected
-                        ? (g.lightTheme ? RGB(255, 255, 255) : RGB(0, 0, 0))
+                        ? g.accentText
                         : (row.enabled ? g.textSecondary : g.textTertiary);
                     RoundFillAA(
                         dc,
@@ -1081,6 +1270,8 @@ namespace sdr::app
         monitorPanel.dragging = -1;
         monitorPanel.dragCode = 0;
         KillTimer(monitorPanel.window, kMonitorThrottleTimerId);
+        monitorPanel.sliding = false;
+        monitorPanel.keyboardNav = false;
         g.ddcService.CloseSession();
 
         ShowWindow(monitorPanel.window, SW_HIDE);
@@ -1091,6 +1282,7 @@ namespace sdr::app
         monitorPanel.hover = -1;
         monitorPanel.pressed = -1;
         monitorPanel.sceneDirty = true;
+        KickUiAnimations();
     }
 
 
@@ -1172,11 +1364,17 @@ namespace sdr::app
             monitorPanel.width,
             monitorPanel.height,
             true);
+        const bool animate = SystemAnimationsEnabled();
+        const int slide = animate ? Mp(10) : 0;
+        monitorPanel.slideTarget = monitorPanel.target;
+        monitorPanel.slideFromOffset = slide;
+        monitorPanel.slideStart = NowSeconds();
+        monitorPanel.sliding = animate;
         SetWindowPos(
             monitorPanel.window,
             HWND_TOPMOST,
             monitorPanel.target.left,
-            monitorPanel.target.top,
+            monitorPanel.target.top + slide,
             monitorPanel.width,
             monitorPanel.height,
             SWP_NOACTIVATE);
@@ -1186,12 +1384,20 @@ namespace sdr::app
         monitorPanel.shown = true;
         monitorPanel.activated = false;
         monitorPanel.suppressed = false;
+        monitorPanel.keyboardNav = false;
         monitorPanel.sceneDirty = true;
 
         ShowWindow(monitorPanel.window, SW_SHOW);
         SetForegroundWindow(monitorPanel.window);
         SetFocus(monitorPanel.window);
+        UpdateWindow(monitorPanel.window);
+        if (animate)
+        {
+            // 等首帧合成，再由统一 UI 帧驱动向上滑入（跟随显示器刷新率）。
+            DwmFlush();
+        }
         InvalidateRect(monitorPanel.window, nullptr, FALSE);
+        KickUiAnimations();
 
         g.ddcService.OpenSession();
     }
@@ -1244,6 +1450,10 @@ namespace sdr::app
                 monitorPanel.status = L"已写入：" + DdcControlName(result.code);
                 monitorPanel.statusIsError = false;
             }
+            if (monitorPanel.dragging < 0 && monitorPanel.dragCode == result.code)
+            {
+                monitorPanel.dragCode = 0;
+            }
             break;
 
         case DdcResultKind::Restore:
@@ -1258,6 +1468,7 @@ namespace sdr::app
         }
 
         MonitorRefreshLayout();
+        KickUiAnimations();
     }
 
 
@@ -1293,11 +1504,12 @@ namespace sdr::app
                 EnsureMonitorBuffers(dc);
                 if (monitorPanel.bufferDc)
                 {
-                    if (monitorPanel.sceneDirty)
+                    const bool live = monitorPanel.liveAcrylic &&
+                                      monitorPanel.paintDc && monitorPanel.maskDc &&
+                                      monitorPanel.paintBits && monitorPanel.maskBits;
+                    if (monitorPanel.sceneDirty ||
+                        (monitorPanel.transparencyOnlyDirty && !(live && monitorPanel.layersValid)))
                     {
-                        const bool live = monitorPanel.liveAcrylic &&
-                                          monitorPanel.paintDc && monitorPanel.maskDc &&
-                                          monitorPanel.paintBits && monitorPanel.maskBits;
                         if (live)
                         {
                             const size_t bytes =
@@ -1324,7 +1536,19 @@ namespace sdr::app
                             DrawMonitorPanel(monitorPanel.bufferDc, false);
                             MakeMonitorOpaque();
                         }
+                        monitorPanel.layersValid = live;
                         monitorPanel.sceneDirty = false;
+                        monitorPanel.transparencyOnlyDirty = false;
+                    }
+                    else if (monitorPanel.transparencyOnlyDirty)
+                    {
+                        CompositeLiveSurface(
+                            monitorPanel.paintBits,
+                            monitorPanel.maskBits,
+                            monitorPanel.bufferBits,
+                            monitorPanel.bufferWidth,
+                            monitorPanel.bufferHeight);
+                        monitorPanel.transparencyOnlyDirty = false;
                     }
                     BitBlt(
                         dc,
@@ -1356,6 +1580,52 @@ namespace sdr::app
             }
             return 0;
 
+        case WM_MOUSEWHEEL:
+        {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (delta == 0 || monitorPanel.rows.empty())
+            {
+                return 0;
+            }
+            int steps = delta / WHEEL_DELTA;
+            if (steps == 0)
+            {
+                steps = delta > 0 ? 1 : -1;
+            }
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(window, &point);
+            int index = MonitorRowAt(point);
+            if (index < 0 && monitorPanel.hover >= 0 &&
+                monitorPanel.hover < static_cast<int>(monitorPanel.rows.size()) &&
+                PtInRect(&monitorPanel.rows[monitorPanel.hover].rect, point))
+            {
+                index = monitorPanel.hover;
+            }
+            if (index < 0)
+            {
+                return 0;
+            }
+            const MonitorRow::Kind kind = monitorPanel.rows[index].kind;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (kind == MonitorRow::Kind::Slider)
+            {
+                StepMonitorValue(index, steps * (shift ? 1 : 5));
+                monitorPanel.hover = index;
+                monitorPanel.keyboardNav = false;
+                monitorPanel.sceneDirty = true;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            else if (kind == MonitorRow::Kind::Choice)
+            {
+                StepMonitorValue(index, steps > 0 ? 1 : -1);
+                monitorPanel.hover = index;
+                monitorPanel.keyboardNav = false;
+                monitorPanel.sceneDirty = true;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+        }
+
         case WM_MOUSEMOVE:
         {
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -1369,6 +1639,7 @@ namespace sdr::app
             if (index != monitorPanel.hover)
             {
                 monitorPanel.hover = index;
+                monitorPanel.keyboardNav = false;
                 monitorPanel.sceneDirty = true;
                 InvalidateRect(window, nullptr, FALSE);
             }
@@ -1500,11 +1771,87 @@ namespace sdr::app
             return 0;
 
         case WM_KEYDOWN:
+        {
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             if (wParam == VK_ESCAPE)
             {
                 CloseMonitorPanel();
+                return 0;
+            }
+            if (wParam == VK_TAB || wParam == VK_DOWN || wParam == VK_UP)
+            {
+                const bool backward = wParam == VK_UP || (wParam == VK_TAB && shift);
+                const int direction = backward ? -1 : 1;
+                const int from = monitorPanel.hover >= 0
+                    ? monitorPanel.hover
+                    : (backward ? static_cast<int>(monitorPanel.rows.size()) : -1);
+                const int next = NextMonitorFocusRow(from, direction, true);
+                if (next >= 0)
+                {
+                    FocusMonitorRow(next);
+                }
+                return 0;
+            }
+            if (wParam == VK_HOME || wParam == VK_END)
+            {
+                const bool home = wParam == VK_HOME;
+                const int next = NextMonitorFocusRow(
+                    home ? -1 : static_cast<int>(monitorPanel.rows.size()),
+                    home ? 1 : -1,
+                    false);
+                if (next >= 0)
+                {
+                    FocusMonitorRow(next);
+                }
+                return 0;
+            }
+            if (monitorPanel.hover < 0 ||
+                monitorPanel.hover >= static_cast<int>(monitorPanel.rows.size()))
+            {
+                return 0;
+            }
+            MonitorRow& row = monitorPanel.rows[monitorPanel.hover];
+            if (wParam == VK_LEFT || wParam == VK_RIGHT)
+            {
+                const int direction = wParam == VK_LEFT ? -1 : 1;
+                if (row.kind == MonitorRow::Kind::Slider)
+                {
+                    StepMonitorValue(monitorPanel.hover, direction * (shift ? 10 : 1));
+                }
+                else if (row.kind == MonitorRow::Kind::Choice)
+                {
+                    StepMonitorValue(monitorPanel.hover, direction);
+                }
+                return 0;
+            }
+            if (wParam == VK_RETURN || wParam == VK_SPACE)
+            {
+                if (row.kind == MonitorRow::Kind::Choice)
+                {
+                    StepMonitorValue(monitorPanel.hover, 1);
+                }
+                else if (row.kind == MonitorRow::Kind::Button)
+                {
+                    if (row.expandable)
+                    {
+                        monitorPanel.detailsExpanded = !monitorPanel.detailsExpanded;
+                        MonitorRefreshLayout();
+                    }
+                    else if (row.text == L"还原备份")
+                    {
+                        const RECT anchorRect = row.rect;
+                        ShowMonitorRestoreMenu(anchorRect);
+                    }
+                }
+                else if (row.kind == MonitorRow::Kind::Display && row.expandable)
+                {
+                    const RECT anchorRect = row.rect;
+                    ShowMonitorSwitchMenu(anchorRect);
+                }
+                return 0;
             }
             return 0;
+        }
 
         case WM_TIMER:
             if (wParam == kMonitorThrottleTimerId)
@@ -1516,6 +1863,7 @@ namespace sdr::app
                 }
                 return 0;
             }
+            // 滑入与读取转圈动画由统一 UI 帧驱动处理。
             break;
 
         case WM_DPICHANGED:

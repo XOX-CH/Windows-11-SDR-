@@ -179,6 +179,126 @@ namespace sdr::app
     }
 
 
+    double ColorLuminance(COLORREF color)
+    {
+        auto linear = [](int channel) -> double
+        {
+            const double value = static_cast<double>(channel) / 255.0;
+            return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * linear(GetRValue(color)) +
+               0.7152 * linear(GetGValue(color)) +
+               0.0722 * linear(GetBValue(color));
+    }
+
+
+    double ColorContrast(COLORREF a, COLORREF b)
+    {
+        const double la = ColorLuminance(a);
+        const double lb = ColorLuminance(b);
+        const double hi = std::max(la, lb);
+        const double lo = std::min(la, lb);
+        return (hi + 0.05) / (lo + 0.05);
+    }
+
+
+    COLORREF ContrastTextColor(COLORREF background)
+    {
+        // 黑/白文字对比度相等的临界亮度约 0.179，取对比度更高的一侧。
+        return ColorLuminance(background) >= 0.18 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+    }
+
+
+    // 用强调色与面板底色混合出“填充轨”色，保证圆球（纯强调色）与填充轨对比度 >= 3.2:1。
+    COLORREF AccentFillColor(COLORREF accent, COLORREF surface, bool lightTheme)
+    {
+        for (int percent = lightTheme ? 28 : 48; percent >= 6; percent -= 2)
+        {
+            const COLORREF fill = BlendColor(surface, accent, percent);
+            if (ColorContrast(accent, fill) >= 3.2)
+            {
+                return fill;
+            }
+        }
+        return BlendColor(surface, accent, lightTheme ? 10 : 30);
+    }
+
+
+    void RefreshAccentRoles()
+    {
+        g.accentSoft = AccentFillColor(g.accent, g.surface, g.lightTheme);
+        g.accentHover = g.lightTheme
+            ? BlendColor(g.accent, RGB(0, 0, 0), 12)
+            : BlendColor(g.accent, RGB(255, 255, 255), 14);
+        g.accentText = ContrastTextColor(g.accent);
+        g.sliderTrack = g.lightTheme ? RGB(196, 196, 196) : RGB(72, 72, 72);
+    }
+
+
+    COLORREF PickAccentFromPalette(const std::vector<BYTE>& palette, bool lightTheme)
+    {
+        const COLORREF surface = lightTheme ? RGB(240, 240, 240) : RGB(36, 36, 36);
+        const COLORREF fallback = lightTheme ? RGB(0, 103, 192) : RGB(96, 205, 255);
+        if (palette.size() < 28)
+        {
+            return fallback;
+        }
+
+        // AccentPalette 前 7 项是系统强调色的明暗梯度（第 8 项为互补色）。
+        // 优先选择满足 WCAG AA（>= 4.5:1）且最接近底色的那一档：
+        // 既保留系统强调色色相，又不会在面板底色上过亮/过暗。
+        constexpr int kGradientSlots = 7;
+        COLORREF best = 0;
+        double bestContrast = 0.0;
+        for (int index = 0; index < kGradientSlots; ++index)
+        {
+            const BYTE* entry = palette.data() + index * 4;
+            const COLORREF color = RGB(entry[0], entry[1], entry[2]);
+            const int maximum = std::max({GetRValue(color), GetGValue(color), GetBValue(color)});
+            const int minimum = std::min({GetRValue(color), GetGValue(color), GetBValue(color)});
+            if (maximum - minimum < 20)
+            {
+                continue;
+            }
+            const double contrast = ColorContrast(color, surface);
+            if (contrast < 4.5)
+            {
+                continue;
+            }
+            if (best == 0 || contrast < bestContrast)
+            {
+                best = color;
+                bestContrast = contrast;
+            }
+        }
+        if (best != 0)
+        {
+            return best;
+        }
+
+        // 没有达到 AA 的候选时，退而选择对比度最高的有色项。
+        double highest = 0.0;
+        for (int index = 0; index < kGradientSlots; ++index)
+        {
+            const BYTE* entry = palette.data() + index * 4;
+            const COLORREF color = RGB(entry[0], entry[1], entry[2]);
+            const int maximum = std::max({GetRValue(color), GetGValue(color), GetBValue(color)});
+            const int minimum = std::min({GetRValue(color), GetGValue(color), GetBValue(color)});
+            if (maximum - minimum < 20)
+            {
+                continue;
+            }
+            const double contrast = ColorContrast(color, surface);
+            if (contrast > highest)
+            {
+                highest = contrast;
+                best = color;
+            }
+        }
+        return best != 0 ? best : fallback;
+    }
+
+
     COLORREF ReadSystemAccent(bool lightTheme)
     {
         std::vector<BYTE> palette;
@@ -188,15 +308,7 @@ namespace sdr::app
                 palette) &&
             palette.size() >= 32)
         {
-            const size_t index = lightTheme ? 3 : 1;
-            const BYTE* entry = palette.data() + index * 4;
-            const COLORREF color = RGB(entry[0], entry[1], entry[2]);
-            const int maximum = std::max({GetRValue(color), GetGValue(color), GetBValue(color)});
-            const int minimum = std::min({GetRValue(color), GetGValue(color), GetBValue(color)});
-            if (maximum >= 45 && maximum - minimum >= 20)
-            {
-                return color;
-            }
+            return PickAccentFromPalette(palette, lightTheme);
         }
 
         return lightTheme ? RGB(0, 103, 192) : RGB(96, 205, 255);
@@ -210,10 +322,82 @@ namespace sdr::app
     }
 
 
+    bool IsHighContrastEnabled()
+    {
+        HIGHCONTRASTW info{};
+        info.cbSize = sizeof(info);
+        return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(info), &info, 0) &&
+               (info.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    }
+
+
+    bool IsRemoteSession()
+    {
+        return GetSystemMetrics(SM_REMOTESESSION) != 0;
+    }
+
+
+    bool IsBatterySaverActive()
+    {
+        SYSTEM_POWER_STATUS status{};
+        if (!GetSystemPowerStatus(&status))
+        {
+            return false;
+        }
+        return (status.SystemStatusFlag & 0x1) != 0;
+    }
+
+
+    // 高对比度、远程桌面或节电模式下关闭亚克力/模糊背景，退回纯色面板。
+    bool SuppressVisualEffects()
+    {
+        return g.highContrast || IsRemoteSession() || IsBatterySaverActive();
+    }
+
+
     void LoadTheme()
     {
         constexpr const wchar_t* personalize =
             L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+        g.highContrast = IsHighContrastEnabled();
+        if (g.highContrast)
+        {
+            // 高对比度主题：完全采用系统调色板，保证可读性。
+            const COLORREF windowBg = GetSysColor(COLOR_WINDOW);
+            const COLORREF windowText = GetSysColor(COLOR_WINDOWTEXT);
+            const int luma =
+                (GetRValue(windowBg) * 299 + GetGValue(windowBg) * 587 + GetBValue(windowBg) * 114) / 1000;
+            g.lightTheme = luma >= 128;
+            g.lightTaskbar = g.lightTheme;
+            g.accent = GetSysColor(COLOR_HIGHLIGHT);
+            g.surface = windowBg;
+            g.border = GetSysColor(COLOR_WINDOWFRAME);
+            if (g.border == g.surface)
+            {
+                g.border = BlendColor(windowBg, windowText, 60);
+            }
+            g.card = windowBg;
+            g.cardHover = BlendColor(windowBg, windowText, 14);
+            g.cardBorder = g.border;
+            g.badgeBackground = windowBg;
+            g.badgeBorder = g.border;
+            g.hoverBackground = BlendColor(windowBg, windowText, 18);
+            g.textPrimary = windowText;
+            g.textSecondary = windowText;
+            g.textTertiary = windowText;
+            g.track = BlendColor(windowBg, windowText, 50);
+            g.hdrDot = g.accent;
+            g.error = windowText;
+            g.surfaceTop = windowBg;
+            g.surfaceBottom = windowBg;
+            g.surfaceHighlight = windowBg;
+            g.accentSoft = AccentFillColor(g.accent, g.surface, g.lightTheme);
+            g.accentHover = g.accent;
+            g.accentText = GetSysColor(COLOR_HIGHLIGHTTEXT);
+            g.sliderTrack = BlendColor(windowBg, windowText, 45);
+            return;
+        }
 
         const bool systemLight = ReadDword(personalize, L"AppsUseLightTheme", 0) != 0;
         g.lightTaskbar = ReadDword(personalize, L"SystemUsesLightTheme", 0) != 0;
@@ -236,7 +420,7 @@ namespace sdr::app
             g.hoverBackground = RGB(226, 226, 226);
             g.textPrimary = RGB(26, 26, 26);
             g.textSecondary = RGB(88, 88, 88);
-            g.textTertiary = RGB(126, 126, 126);
+            g.textTertiary = RGB(104, 104, 104);
             g.track = RGB(196, 196, 196);
             g.hdrDot = RGB(15, 123, 15);
             g.error = RGB(196, 43, 28);
@@ -264,6 +448,7 @@ namespace sdr::app
         g.surfaceTop = BlendColor(g.surface, RGB(255, 255, 255), g.lightTheme ? 3 : 4);
         g.surfaceBottom = BlendColor(g.surface, RGB(0, 0, 0), g.lightTheme ? 3 : 8);
         g.surfaceHighlight = BlendColor(g.surface, RGB(255, 255, 255), g.lightTheme ? 30 : 7);
+        RefreshAccentRoles();
     }
 
 
@@ -352,12 +537,13 @@ namespace sdr::app
             return;
         }
 
-        // 字号阶梯：Body Strong 14 SemiBold / Body 14 / Caption 12 / Subtitle 20。
-        // 中英文统一使用微软雅黑，图标仍走 Segoe Fluent Icons / MDL2。
+        // 字号阶梯：Display 26（主数值）/ Body Strong 14 / Body 14 / Caption 12。
+        // 中文使用微软雅黑，主数值使用 Segoe UI Variable 的等宽数字（落在 Display 光学尺寸）。
         const wchar_t* uiFace = PickFace(
             {L"Microsoft YaHei UI", L"Microsoft YaHei"}, L"Microsoft YaHei UI");
         const wchar_t* displayFace = PickFace(
-            {L"Microsoft YaHei UI", L"Microsoft YaHei"}, L"Microsoft YaHei UI");
+            {L"Segoe UI Variable Display", L"Segoe UI Variable Text", L"Segoe UI", L"Microsoft YaHei UI"},
+            L"Microsoft YaHei UI");
         const wchar_t* iconFace = PickFace(
             {L"Segoe Fluent Icons", L"Segoe MDL2 Assets"}, L"Segoe MDL2 Assets");
 
@@ -365,7 +551,7 @@ namespace sdr::app
         g.fontTitle = CreateUiFont(14, FW_SEMIBOLD, uiFace);        // Body Strong
         g.fontBody = CreateUiFont(14, FW_NORMAL, uiFace);            // Body
         g.fontBodyBold = CreateUiFont(14, FW_SEMIBOLD, uiFace);      // Body Strong
-        g.fontPercent = CreateUiFont(16, FW_SEMIBOLD, displayFace);  // 滑块数值
+        g.fontPercent = CreateUiFont(26, FW_SEMIBOLD, displayFace);  // 主数值（等宽数字）
         g.fontBadge = CreateUiFont(12, FW_NORMAL, uiFace);           // Caption
         g.fontCaption = CreateUiFont(12, FW_NORMAL, uiFace);         // Caption
 
@@ -477,6 +663,10 @@ namespace sdr::app
 
     bool TransparencyEnabled()
     {
+        if (SuppressVisualEffects())
+        {
+            return false;
+        }
         DWORD enabled = 1;
         DWORD size = sizeof(enabled);
         RegGetValueW(
@@ -518,9 +708,12 @@ namespace sdr::app
             const COLORREF tint = PanelTintColor();
             policy.state = 4;
             policy.flags = 0x20 | 0x40 | 0x80 | 0x100;
-            // 透明度 100% 时 alpha 为 0，DWM 会把它当成“无亚克力”，导致闪一下
-            // 且底色突然变暗；保留 3% 的极淡染色，肉眼不可见但材质连续。
-            const int acrylicAlpha = std::max(8, SurfaceAlpha());
+            // 亚克力底层使用固定染色浓度，窗口内容层的 scrim alpha 才跟随“透明度”滑条。
+            // 之前两层都乘 SurfaceAlpha()，等效透明度变成 (1 - T)^2（如 35% 实际仅约 12% 透出），
+            // 且 100% 时底层染色几乎为 0，亮背景下文字不可读。固定 60% 染色后透明度线性生效，
+            // 100% 时保留磨砂亚克力底，文字仍清晰。
+            constexpr int kAcrylicTintAlpha = 0x99;
+            const int acrylicAlpha = kAcrylicTintAlpha;
             policy.gradientColor =
                 (static_cast<DWORD>(acrylicAlpha) << 24) |
                 (static_cast<DWORD>(GetBValue(tint)) << 16) |

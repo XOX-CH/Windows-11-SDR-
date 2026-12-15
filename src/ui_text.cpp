@@ -111,6 +111,8 @@ namespace sdr::app
 
     void DestroyMaskBuffer()
     {
+        g.layersValid = false;
+        g.transparencyOnlyDirty = false;
         if (g.maskDc)
         {
             if (g.oldMaskBitmap)
@@ -132,6 +134,8 @@ namespace sdr::app
 
     void DestroyPaintBuffer()
     {
+        g.layersValid = false;
+        g.transparencyOnlyDirty = false;
         if (g.paintDc)
         {
             if (g.oldPaintBitmap)
@@ -176,6 +180,8 @@ namespace sdr::app
 
     void DestroyBackBuffer()
     {
+        g.layersValid = false;
+        g.transparencyOnlyDirty = false;
         if (g.bufferDc)
         {
             if (g.oldBufferBitmap)
@@ -1271,6 +1277,19 @@ namespace sdr::app
         const int scrimG = GetGValue(scrim) * scrimAlpha / 255;
         const int scrimR = GetRValue(scrim) * scrimAlpha / 255;
 
+        // 查找表替代逐像素除法：inverse coverage -> 各通道叠加量与 alpha 增量。
+        BYTE addB[256]{};
+        BYTE addG[256]{};
+        BYTE addR[256]{};
+        BYTE addA[256]{};
+        for (int inverse = 0; inverse < 256; ++inverse)
+        {
+            addB[inverse] = static_cast<BYTE>((scrimB * inverse + 127) / 255);
+            addG[inverse] = static_cast<BYTE>((scrimG * inverse + 127) / 255);
+            addR[inverse] = static_cast<BYTE>((scrimR * inverse + 127) / 255);
+            addA[inverse] = static_cast<BYTE>((scrimAlpha * inverse + 127) / 255);
+        }
+
         for (int y = 0; y < height; ++y)
         {
             const BYTE* paintRow = paint + y * stride;
@@ -1285,10 +1304,13 @@ namespace sdr::app
                     maskPixel[0],
                     std::max<int>(maskPixel[1], maskPixel[2]));
                 const int inverse = 255 - coverage;
-                outputPixel[0] = static_cast<BYTE>(std::min(255, paintPixel[0] + scrimB * inverse / 255));
-                outputPixel[1] = static_cast<BYTE>(std::min(255, paintPixel[1] + scrimG * inverse / 255));
-                outputPixel[2] = static_cast<BYTE>(std::min(255, paintPixel[2] + scrimR * inverse / 255));
-                outputPixel[3] = static_cast<BYTE>(coverage + scrimAlpha * inverse / 255);
+                const int blue = paintPixel[0] + addB[inverse];
+                const int green = paintPixel[1] + addG[inverse];
+                const int red = paintPixel[2] + addR[inverse];
+                outputPixel[0] = static_cast<BYTE>(blue > 255 ? 255 : blue);
+                outputPixel[1] = static_cast<BYTE>(green > 255 ? 255 : green);
+                outputPixel[2] = static_cast<BYTE>(red > 255 ? 255 : red);
+                outputPixel[3] = static_cast<BYTE>(coverage + addA[inverse]);
             }
         }
     }

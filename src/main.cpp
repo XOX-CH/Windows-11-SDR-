@@ -380,6 +380,10 @@ namespace sdr::app
         }
 
         g.settingError = failed;
+        if (failed)
+        {
+            ShowSettingToast();
+        }
         UpdateTrayTooltip();
         InvalidateUi();
         if (g.eyeCare)
@@ -599,6 +603,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     // 启动后立即写回上次保存的显示器设置，不再等待定时器。
     g.ddcService.ApplySavedProfiles();
     InitializeLiveBoost();
+    StartUiFrameThread();
     StartBrightnessWriter();
     RefreshDisplays();
     LoadEyeCareSettings();
@@ -639,6 +644,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     StopAnimThread();
     StopEyeCareFadeThread();
     StopBrightnessWriter();
+    StopUiFrameThread();
     g.ddcService.Stop();
     RemoveTrayIcon();
     DestroyFonts();

@@ -73,7 +73,7 @@ namespace sdr::app
 
     constexpr int kWindowWidthDip = 320;
 
-    constexpr int kWindowHeightDip = 184;
+    constexpr int kWindowHeightDip = 192;
 
     constexpr int kHideDelayMs = 180;
 
@@ -119,6 +119,9 @@ namespace sdr::app
     constexpr int kWheelStep = 5;
 
     constexpr UINT kFlashHideMs = 1400;
+    constexpr UINT kUiFrameMessage = WM_APP + 10;
+    constexpr int kToastVisibleMs = 2600;
+    constexpr int kMonitorOpenAnimMs = 150;
 
 
     constexpr int kMenuOpen = 1000;
@@ -273,6 +276,28 @@ namespace sdr::app
         bool keyboardFocusVisible = false;
         bool dragging = false;
         bool menuOpen = false;
+        // 各交互部件 0..1 的悬停/按压过渡进度（按 Part 枚举索引）。
+        float partVisual[7]{};
+        float toastVisual = 0.0f;
+        bool toastVisible = false;
+        double toastShownAt = 0.0;
+        bool transparencyRepaintPending = false;
+        bool layersValid = false;
+        bool transparencyOnlyDirty = false;
+        bool highContrast = false;
+        // 由系统强调色派生的角色色：强调色（圆球/开关/焦点）、填充轨、悬停色、强调色上的文字。
+        COLORREF accentSoft = RGB(52, 118, 128);
+        COLORREF accentHover = RGB(80, 200, 220);
+        COLORREF accentText = RGB(0, 0, 0);
+        COLORREF sliderTrack = RGB(72, 72, 72);
+
+        // 统一 UI 帧驱动：DwmFlush 跟随显示器刷新率（160Hz 等），QPC 做时间基准。
+        double uiFrameLastTime = 0.0;
+        std::thread uiFrameThread;
+        HANDLE uiFrameWake = nullptr;
+        std::atomic<bool> uiFrameActive{false};
+        std::atomic<bool> uiFramePosted{false};
+        std::atomic<bool> uiFrameStop{false};
 
         bool eyeCare = false;
         int eyeCareLevel = 50;
@@ -290,7 +315,7 @@ namespace sdr::app
         float eyeSwitchVisual = 0.0f;
         float eyeSwitchAnimFrom = 0.0f;
         float eyeSwitchAnimTo = 0.0f;
-        ULONGLONG eyeSwitchAnimStart = 0;
+        double eyeSwitchAnimStart = 0.0;
         bool eyeSwitchAnimating = false;
         int transparency = kDefaultTransparency;
         // 面板背景灰阶：0 深色 / 1 浅色 / 2 跟随系统，由右键菜单选择并持久化。
@@ -489,6 +514,8 @@ namespace sdr::app
         bool shown = false;
         bool activated = false;
         bool sceneDirty = true;
+        bool layersValid = false;
+        bool transparencyOnlyDirty = false;
         int result = 0;
         int dpi = 96;
         ULONGLONG lastClosed = 0;
@@ -501,7 +528,8 @@ namespace sdr::app
         RECT sliderHit{};
         RECT target{};
         int slideFrom = 0;
-        ULONGLONG slideStart = 0;
+        double slideStart = 0.0;
+        bool sliding = false;
 
         HDC bufferDc = nullptr;
         HBITMAP bufferBitmap = nullptr;
@@ -577,6 +605,8 @@ namespace sdr::app
         bool activated = false;
         bool suppressed = false;
         bool sceneDirty = true;
+        bool layersValid = false;
+        bool transparencyOnlyDirty = false;
         bool liveAcrylic = false;
         bool trackingMouse = false;
         std::vector<DdcMonitor> monitors;
@@ -590,6 +620,11 @@ namespace sdr::app
         ULONGLONG lastSend = 0;
         unsigned generation = 0;
         bool detailsExpanded = false;
+        bool keyboardNav = false;
+        bool sliding = false;
+        int slideFromOffset = 0;
+        double slideStart = 0.0;
+        RECT slideTarget{};
         std::wstring status;
         bool statusIsError = false;
         bool reading = false;
@@ -718,7 +753,7 @@ namespace sdr::app
     COLORREF UiColor(COLORREF color, bool maskMode);
     void CompositeLiveSurface(void* paintBits, void* maskBits, void* outputBits, int width, int height);
     void MakeSurfaceOpaque();
-    void DrawSwitch(HDC dc, const RECT& rect, float progress, bool hover, bool maskMode);
+    void DrawSwitch(HDC dc, const RECT& rect, float progress, float hover, bool maskMode);
     void DrawUi(HDC dc, bool maskMode);
     void InvalidateUi();
     void UpdateTrayTooltip();
@@ -871,4 +906,11 @@ namespace sdr::app
     bool IsBackgroundLaunch();
     bool ActivateExistingInstance();
     bool RegisterWindowClass();
+    void ShowSettingToast();
+    bool SuppressVisualEffects();
+    double NowSeconds();
+    void KickUiAnimations();
+    void StartUiFrameThread();
+    void StopUiFrameThread();
+    COLORREF ContrastTextColor(COLORREF background);
 }
