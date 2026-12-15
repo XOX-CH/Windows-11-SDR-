@@ -4,6 +4,7 @@ obj/
 
 # IDE / 本地工作目录
 .trae/
+.workbuddy/
 
 # 本地构建输出（如需发布 exe，可手动放入 bin/ 并提交）
 bin/*.pdb
