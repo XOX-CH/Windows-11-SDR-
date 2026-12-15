@@ -70,10 +70,13 @@ try {
     & cl.exe @common /I $src /Fo"$obj\main.obj" "$src\main.cpp"
     if ($LASTEXITCODE -ne 0) { throw "cl main failed: $LASTEXITCODE" }
 
+    & cl.exe @common /I $src /Fo"$obj\monitor_ddc.obj" "$src\monitor_ddc.cpp"
+    if ($LASTEXITCODE -ne 0) { throw "cl monitor_ddc failed: $LASTEXITCODE" }
+
     & link.exe /nologo /LTCG /OPT:REF /OPT:ICF /MACHINE:X64 /SUBSYSTEM:WINDOWS /MANIFEST:NO `
         /OUT:"$bin\SdrTray.exe" `
-        "$obj\display_config.obj" "$obj\main.obj" "$obj\app.res" `
-        user32.lib gdi32.lib msimg32.lib shell32.lib advapi32.lib dwmapi.lib shcore.lib ole32.lib
+        "$obj\display_config.obj" "$obj\main.obj" "$obj\monitor_ddc.obj" "$obj\app.res" `
+        user32.lib gdi32.lib msimg32.lib shell32.lib advapi32.lib dwmapi.lib shcore.lib ole32.lib dxva2.lib
     if ($LASTEXITCODE -ne 0) { throw "link failed: $LASTEXITCODE" }
 }
 finally {

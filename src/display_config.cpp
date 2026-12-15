@@ -181,96 +181,112 @@ namespace
                display.adapterId.LowPart == path.targetInfo.adapterId.LowPart &&
                display.targetId == path.targetInfo.id;
     }
+
+    std::vector<SdrDisplay> EnumerateDisplays(bool hdrOnly)
+    {
+        std::vector<SdrDisplay> displays;
+
+        UINT32 pathCount = 0;
+        UINT32 modeCount = 0;
+        if (GetDisplayConfigBufferSizes(kQdcOnlyActivePaths, &pathCount, &modeCount) != ERROR_SUCCESS ||
+            pathCount == 0)
+        {
+            return displays;
+        }
+
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+
+        LONG result = QueryDisplayConfig(
+            kQdcOnlyActivePaths,
+            &pathCount,
+            paths.data(),
+            &modeCount,
+            modes.data(),
+            nullptr);
+        if (result != ERROR_SUCCESS)
+        {
+            return displays;
+        }
+
+        paths.resize(pathCount);
+        const std::wstring primaryGdiName = GetPrimaryGdiName();
+        int fallbackNumber = 0;
+
+        for (const DISPLAYCONFIG_PATH_INFO& path : paths)
+        {
+            if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0 ||
+                !path.targetInfo.targetAvailable)
+            {
+                continue;
+            }
+
+            const bool hdr = IsHdrEnabled(path);
+            if (hdrOnly && !hdr)
+            {
+                continue;
+            }
+
+            bool duplicate = false;
+            for (const SdrDisplay& existing : displays)
+            {
+                if (SameTarget(existing, path))
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate)
+            {
+                continue;
+            }
+
+            ++fallbackNumber;
+            std::wstring friendlyName;
+            std::wstring devicePath;
+            GetTargetName(path, friendlyName, devicePath);
+
+            std::wstring gdiName = GetSourceGdiName(path);
+            int displayNumber = GetDisplayNumber(gdiName, fallbackNumber);
+            if (friendlyName.empty())
+            {
+                friendlyName = L"显示器 " + std::to_wstring(displayNumber);
+            }
+
+            SdrDisplay display;
+            display.friendlyName = std::move(friendlyName);
+            display.devicePath = std::move(devicePath);
+            display.gdiName = std::move(gdiName);
+            display.adapterId = path.targetInfo.adapterId;
+            display.targetId = path.targetInfo.id;
+            display.displayNumber = displayNumber;
+            display.isPrimary = !primaryGdiName.empty() &&
+                                _wcsicmp(display.gdiName.c_str(), primaryGdiName.c_str()) == 0;
+            display.hdr = hdr;
+            displays.push_back(std::move(display));
+        }
+
+        std::sort(displays.begin(), displays.end(), [](const SdrDisplay& left, const SdrDisplay& right)
+        {
+            if (left.isPrimary != right.isPrimary)
+            {
+                return left.isPrimary;
+            }
+            return left.displayNumber < right.displayNumber;
+        });
+
+        return displays;
+    }
 }
 
 std::vector<SdrDisplay> SdrDisplayService::GetHdrDisplays() const
 {
-    std::vector<SdrDisplay> displays;
+    return EnumerateDisplays(true);
+}
 
-    UINT32 pathCount = 0;
-    UINT32 modeCount = 0;
-    if (GetDisplayConfigBufferSizes(kQdcOnlyActivePaths, &pathCount, &modeCount) != ERROR_SUCCESS ||
-        pathCount == 0)
-    {
-        return displays;
-    }
-
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-
-    LONG result = QueryDisplayConfig(
-        kQdcOnlyActivePaths,
-        &pathCount,
-        paths.data(),
-        &modeCount,
-        modes.data(),
-        nullptr);
-    if (result != ERROR_SUCCESS)
-    {
-        return displays;
-    }
-
-    paths.resize(pathCount);
-    const std::wstring primaryGdiName = GetPrimaryGdiName();
-    int fallbackNumber = 0;
-
-    for (const DISPLAYCONFIG_PATH_INFO& path : paths)
-    {
-        if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0 ||
-            !path.targetInfo.targetAvailable ||
-            !IsHdrEnabled(path))
-        {
-            continue;
-        }
-
-        bool duplicate = false;
-        for (const SdrDisplay& existing : displays)
-        {
-            if (SameTarget(existing, path))
-            {
-                duplicate = true;
-                break;
-            }
-        }
-        if (duplicate)
-        {
-            continue;
-        }
-
-        ++fallbackNumber;
-        std::wstring friendlyName;
-        std::wstring devicePath;
-        GetTargetName(path, friendlyName, devicePath);
-
-        std::wstring gdiName = GetSourceGdiName(path);
-        int displayNumber = GetDisplayNumber(gdiName, fallbackNumber);
-        if (friendlyName.empty())
-        {
-            friendlyName = L"显示器 " + std::to_wstring(displayNumber);
-        }
-
-        SdrDisplay display;
-        display.friendlyName = std::move(friendlyName);
-        display.devicePath = std::move(devicePath);
-        display.gdiName = std::move(gdiName);
-        display.adapterId = path.targetInfo.adapterId;
-        display.targetId = path.targetInfo.id;
-        display.displayNumber = displayNumber;
-        display.isPrimary = !primaryGdiName.empty() &&
-                            _wcsicmp(display.gdiName.c_str(), primaryGdiName.c_str()) == 0;
-        displays.push_back(std::move(display));
-    }
-
-    std::sort(displays.begin(), displays.end(), [](const SdrDisplay& left, const SdrDisplay& right)
-    {
-        if (left.isPrimary != right.isPrimary)
-        {
-            return left.isPrimary;
-        }
-        return left.displayNumber < right.displayNumber;
-    });
-
-    return displays;
+std::vector<SdrDisplay> SdrDisplayService::GetAllDisplays() const
+{
+    return EnumerateDisplays(false);
 }
 
 std::vector<std::wstring> SdrDisplayService::GetActiveGdiNames() const
