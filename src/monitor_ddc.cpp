@@ -1,6 +1,8 @@
 #include "monitor_ddc.h"
 
+#include "ddc_caps.h"
 #include "display_config.h"
+#include "sdr_log.h"
 
 #include <highlevelmonitorconfigurationapi.h>
 #include <lowlevelmonitorconfigurationapi.h>
@@ -59,92 +61,6 @@ namespace
         default:
             return 0;
         }
-    }
-
-    bool ParseCapabilities(const char* caps, std::map<BYTE, std::vector<DWORD>>& declared)
-    {
-        if (!caps)
-        {
-            return false;
-        }
-
-        const char* cursor = std::strstr(caps, "vcp(");
-        if (!cursor)
-        {
-            return false;
-        }
-        cursor += 4;
-
-        auto hexValue = [](char c) -> int
-        {
-            if (c >= '0' && c <= '9')
-            {
-                return c - '0';
-            }
-            if (c >= 'a' && c <= 'f')
-            {
-                return 10 + c - 'a';
-            }
-            if (c >= 'A' && c <= 'F')
-            {
-                return 10 + c - 'A';
-            }
-            return -1;
-        };
-
-        while (*cursor && *cursor != ')')
-        {
-            while (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' || *cursor == '\n')
-            {
-                ++cursor;
-            }
-            const int high = hexValue(cursor[0]);
-            const int low = hexValue(cursor[1]);
-            if (high < 0 || low < 0)
-            {
-                if (*cursor && *cursor != ')')
-                {
-                    ++cursor;
-                    continue;
-                }
-                break;
-            }
-
-            const BYTE code = static_cast<BYTE>((high << 4) | low);
-            cursor += 2;
-
-            std::vector<DWORD> values;
-            if (*cursor == '(')
-            {
-                ++cursor;
-                while (*cursor && *cursor != ')')
-                {
-                    while (*cursor == ' ' || *cursor == '\t')
-                    {
-                        ++cursor;
-                    }
-                    const int valueHigh = hexValue(cursor[0]);
-                    const int valueLow = hexValue(cursor[1]);
-                    if (valueHigh >= 0 && valueLow >= 0)
-                    {
-                        values.push_back(static_cast<DWORD>((valueHigh << 4) | valueLow));
-                        cursor += 2;
-                    }
-                    else if (*cursor && *cursor != ')')
-                    {
-                        ++cursor;
-                    }
-                }
-                if (*cursor == ')')
-                {
-                    ++cursor;
-                }
-            }
-
-            declared[code] = std::move(values);
-        }
-
-        return !declared.empty();
     }
 
     std::wstring FormatHex(BYTE value)
@@ -690,6 +606,7 @@ std::wstring DdcService::GdiNameForKey(const std::wstring& monitorKey) const
 
 void DdcService::WorkerLoop()
 {
+    sdr::log::Info(L"DDC 工作线程启动");
     for (;;)
     {
         bool doSession = false;
@@ -784,6 +701,7 @@ void DdcService::WorkerLoop()
         }
     }
 
+    sdr::log::Info(L"DDC 工作线程退出");
     workerExited_ = true;
 }
 
@@ -795,6 +713,9 @@ void DdcService::EnumerateSession()
     std::vector<DdcMonitor> monitors;
     monitors.reserve(displays.size());
     bool backupSaved = false;
+    sdr::log::Info(
+        L"DDC 枚举开始：活动显示器 %llu 个",
+        static_cast<unsigned long long>(displays.size()));
 
     for (const SdrDisplay& display : displays)
     {
@@ -815,6 +736,7 @@ void DdcService::EnumerateSession()
         if (!handle)
         {
             monitor.status = L"未找到物理显示器句柄";
+            sdr::log::Warn(L"DDC 枚举：显示器 %ls 未找到物理句柄", monitor.friendlyName.c_str());
             monitors.push_back(std::move(monitor));
             continue;
         }
@@ -831,19 +753,24 @@ void DdcService::EnumerateSession()
                     caps.data(),
                     static_cast<DWORD>(caps.size())))
             {
-                capsOk = ParseCapabilities(caps.data(), declared);
+                capsOk = sdr::ddc::ParseCapabilities(caps.data(), declared);
             }
         }
 
         if (!capsOk)
         {
             monitor.status = L"DDC 能力读取失败";
+            sdr::log::Warn(L"DDC 枚举：显示器 %ls 能力串读取或解析失败", monitor.friendlyName.c_str());
             DestroyPhysicalMonitor(handle);
             monitors.push_back(std::move(monitor));
             continue;
         }
 
         monitor.ddcAvailable = true;
+        sdr::log::Info(
+            L"DDC 可用：%ls（能力项 %llu 个）",
+            monitor.friendlyName.c_str(),
+            static_cast<unsigned long long>(declared.size()));
 
         const BYTE writable[] = {
             kDdcBrightness,
@@ -935,6 +862,7 @@ void DdcService::EnumerateSession()
         if (SaveBackupIfAbsent(monitor))
         {
             backupSaved = true;
+            sdr::log::Info(L"DDC 已自动备份 %ls 的当前设置", monitor.friendlyName.c_str());
         }
 
         DestroyPhysicalMonitor(handle);
@@ -989,6 +917,10 @@ void DdcService::ReadControl(const std::wstring& monitorKey, BYTE code)
     const HANDLE handle = OpenMonitorHandle(GdiNameForKey(monitorKey));
     if (!handle)
     {
+        sdr::log::Warn(
+            L"DDC 读取失败：monitor=%ls code=%ls（显示器句柄不可用）",
+            monitorKey.c_str(),
+            FormatHex(code).c_str());
         return;
     }
 
@@ -996,6 +928,13 @@ void DdcService::ReadControl(const std::wstring& monitorKey, BYTE code)
     DWORD value = 0;
     const bool ok = ReadVcpRaw(handle, code, value, maxValue);
     DestroyPhysicalMonitor(handle);
+    if (!ok)
+    {
+        sdr::log::Warn(
+            L"DDC 读取失败：monitor=%ls code=%ls",
+            monitorKey.c_str(),
+            FormatHex(code).c_str());
+    }
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1097,6 +1036,11 @@ void DdcService::WriteControl(const WriteKey& key, const PendingWrite& write)
         result.ok = false;
         result.generation = write.generation;
         result.message = L"显示器句柄已失效";
+        sdr::log::Warn(
+            L"DDC 写入失败：monitor=%ls code=%ls target=%lu（显示器句柄已失效）",
+            key.monitorKey.c_str(),
+            FormatHex(key.code).c_str(),
+            target);
         PostResult(result);
         return;
     }
@@ -1106,6 +1050,25 @@ void DdcService::WriteControl(const WriteKey& key, const PendingWrite& write)
     int attempts = 0;
     const bool sent = WriteVcpVerified(handle, key.code, target, readBack, verified, attempts);
     DestroyPhysicalMonitor(handle);
+    if (!sent)
+    {
+        sdr::log::Error(
+            L"DDC 写入失败：monitor=%ls code=%ls target=%lu attempts=%d",
+            key.monitorKey.c_str(),
+            FormatHex(key.code).c_str(),
+            target,
+            attempts);
+    }
+    else if (!verified)
+    {
+        sdr::log::Warn(
+            L"DDC 写入回读不一致：monitor=%ls code=%ls target=%lu readBack=%lu attempts=%d",
+            key.monitorKey.c_str(),
+            FormatHex(key.code).c_str(),
+            target,
+            readBack,
+            attempts);
+    }
 
     DdcResult result;
     result.kind = DdcResultKind::Write;
@@ -1207,6 +1170,9 @@ bool DdcService::SaveBackupIfAbsent(DdcMonitor& monitor)
         {
             RegCloseKey(key);
             monitor.status = L"部分项目读取失败，未自动备份";
+            sdr::log::Warn(
+                L"DDC 自动备份跳过：%ls 部分项目读取失败",
+                monitor.friendlyName.c_str());
             return false;
         }
         values[code] = control->value;
@@ -1234,6 +1200,10 @@ bool DdcService::SaveBackupIfAbsent(DdcMonitor& monitor)
     }
 
     RegCloseKey(key);
+    if (!ok)
+    {
+        sdr::log::Warn(L"DDC 自动备份写入注册表失败：%ls", monitor.friendlyName.c_str());
+    }
     monitor.backupExists = ok;
     return ok;
 }
@@ -1394,8 +1364,15 @@ void DdcService::ApplyProfiles()
         const HANDLE handle = OpenMonitorHandle(display.gdiName);
         if (!handle)
         {
+            sdr::log::Warn(
+                L"开机恢复设置跳过：%ls 显示器句柄不可用",
+                display.friendlyName.c_str());
             continue;
         }
+        sdr::log::Info(
+            L"开机恢复设置：%ls（%llu 项）",
+            display.friendlyName.c_str(),
+            static_cast<unsigned long long>(values.size()));
 
         std::map<BYTE, std::vector<DWORD>> declared;
         DWORD capsLength = 0;
@@ -1408,7 +1385,7 @@ void DdcService::ApplyProfiles()
                     caps.data(),
                     static_cast<DWORD>(caps.size())))
             {
-                ParseCapabilities(caps.data(), declared);
+                sdr::ddc::ParseCapabilities(caps.data(), declared);
             }
         }
 
@@ -1456,6 +1433,14 @@ void DdcService::ApplyProfiles()
                 continue;
             }
             WriteVcpVerified(handle, code, target, readBack, verified, attempts);
+            if (!verified)
+            {
+                sdr::log::Warn(
+                    L"开机恢复设置写入未通过回读校验：%ls code=%ls target=%lu",
+                    display.friendlyName.c_str(),
+                    FormatHex(code).c_str(),
+                    target);
+            }
         }
 
         DestroyPhysicalMonitor(handle);
@@ -1472,6 +1457,7 @@ void DdcService::RestoreBackup(const std::wstring& monitorKey)
         result.monitorKey = monitorKey;
         result.ok = false;
         result.message = L"没有可用的备份";
+        sdr::log::Warn(L"DDC 还原失败：monitor=%ls 没有可用的备份", monitorKey.c_str());
         PostResult(result);
         return;
     }
@@ -1484,6 +1470,7 @@ void DdcService::RestoreBackup(const std::wstring& monitorKey)
         result.monitorKey = monitorKey;
         result.ok = false;
         result.message = L"显示器句柄已失效";
+        sdr::log::Warn(L"DDC 还原失败：monitor=%ls 显示器句柄已失效", monitorKey.c_str());
         PostResult(result);
         return;
     }
@@ -1597,5 +1584,21 @@ void DdcService::RestoreBackup(const std::wstring& monitorKey)
     result.message = failed == 0
         ? L"还原完成"
         : L"还原完成，失败项：" + failures;
+    if (failed == 0)
+    {
+        sdr::log::Info(
+            L"DDC 还原完成：monitor=%ls 成功 %d 项",
+            monitorKey.c_str(),
+            success);
+    }
+    else
+    {
+        sdr::log::Warn(
+            L"DDC 还原部分失败：monitor=%ls 成功 %d 项，失败 %d 项（%ls）",
+            monitorKey.c_str(),
+            success,
+            failed,
+            failures.c_str());
+    }
     PostResult(result);
 }

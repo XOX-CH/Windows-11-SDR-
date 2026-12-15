@@ -34,9 +34,19 @@
 
 产物为 `bin\SdrTray.exe`。加 `-Clean` 可先清理 `obj` 与 `bin` 目录。
 
+运行单元测试（覆盖 SDR 换算、色温与 Gamma Ramp 计算、夜间模式 Bond 解析、DDC 能力串解析与诊断日志）：
+
+```powershell
+.\test.ps1
+```
+
 代码签名（可选）：设置 `SDR_SIGN_THUMBPRINT`（证书已装入证书存储）或 `SDR_SIGN_PFX` + `SDR_SIGN_PFX_PASSWORD` 后，脚本会用 `signtool` 对产物做 SHA-256 时间戳签名。
 
 开源发布计划通过 [SignPath Foundation](https://signpath.org/) 提供的免费 OV 级签名：`.github/workflows/build-sign.yml` 会在 GitHub 托管代理上构建并提交签名请求。审批通过后配置仓库 Secret `SIGNPATH_API_TOKEN` 与变量 `SIGNPATH_ORGANIZATION_ID` / `SIGNPATH_PROJECT_SLUG` / `SIGNPATH_SIGNING_POLICY_SLUG` 即可启用；未配置时工作流只产出未签名构建。
+
+## 诊断日志
+
+程序会把关键运行事件写入 `%LOCALAPPDATA%\SdrBrightnessTray\SdrTray.log`（单文件超过 512 KB 自动轮换为 `SdrTray.log.1`），包括启动/退出、亮度写入失败、DDC 读写与还原结果、热键注册失败等。反馈问题时附上该文件即可；设置环境变量 `SDRTRAY_NO_LOG=1` 可关闭日志。
 
 ## 环境要求
 

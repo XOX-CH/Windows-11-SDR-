@@ -29,9 +29,12 @@
 #include <thread>
 #include <vector>
 
+#include "color_temp.h"
 #include "display_config.h"
 #include "monitor_ddc.h"
+#include "night_light.h"
 #include "resource.h"
+#include "sdr_log.h"
 
 namespace
 {
@@ -2814,6 +2817,14 @@ namespace
         g.hotkeyToggle = RegisterHotKey(g.window, kHotkeyToggle, kHotkeyModifiers, 'B') != FALSE;
         g.hotkeyUp = RegisterHotKey(g.window, kHotkeyUp, kHotkeyModifiers, VK_UP) != FALSE;
         g.hotkeyDown = RegisterHotKey(g.window, kHotkeyDown, kHotkeyModifiers, VK_DOWN) != FALSE;
+        if (!g.hotkeyToggle)
+        {
+            sdr::log::Warn(L"全局热键 Ctrl+Alt+B 注册失败（可能已被其他程序占用）");
+        }
+        if (!g.hotkeyUp || !g.hotkeyDown)
+        {
+            sdr::log::Warn(L"全局热键 Ctrl+Alt+↑/↓ 注册失败（可能已被其他程序占用）");
+        }
     }
 
     void UnregisterHotkeys()
@@ -3417,321 +3428,6 @@ namespace
         L"default$windows.data.bluelightreduction.bluelightreductionstate\\"
         L"windows.data.bluelightreduction.bluelightreductionstate";
 
-    struct BondReader
-    {
-        const std::vector<BYTE>& data;
-        size_t pos = 0;
-        bool ok = true;
-
-        int Byte()
-        {
-            if (!ok || pos >= data.size())
-            {
-                ok = false;
-                return 0;
-            }
-            return data[pos++];
-        }
-
-        uint64_t Varint()
-        {
-            uint64_t value = 0;
-            int shift = 0;
-            for (int i = 0; i < 10; ++i)
-            {
-                const int byte = Byte();
-                if (!ok)
-                {
-                    return 0;
-                }
-                value |= static_cast<uint64_t>(byte & 0x7F) << shift;
-                if ((byte & 0x80) == 0)
-                {
-                    return value;
-                }
-                shift += 7;
-            }
-            ok = false;
-            return 0;
-        }
-
-        void SkipBytes(size_t count)
-        {
-            if (!ok || pos + count > data.size())
-            {
-                ok = false;
-                return;
-            }
-            pos += count;
-        }
-
-        // 返回 false 表示字段结束；用 ok 区分“正常结束”和“解析失败”。
-        bool ReadField(uint16_t& id, int& type)
-        {
-            const int raw = Byte();
-            if (!ok)
-            {
-                return false;
-            }
-
-            type = raw & 0x1F;
-            const int idBits = raw >> 5;
-            if (type == 0 || type == 1 || type < 2 || type > 18)
-            {
-                return false;
-            }
-
-            if (idBits == 7)
-            {
-                const int low = Byte();
-                const int high = Byte();
-                id = static_cast<uint16_t>(low | (high << 8));
-            }
-            else if (idBits == 6)
-            {
-                id = static_cast<uint16_t>(Byte());
-            }
-            else
-            {
-                id = static_cast<uint16_t>(idBits);
-            }
-            return ok;
-        }
-
-        bool SkipValue(int type, int depth)
-        {
-            if (depth > 32)
-            {
-                ok = false;
-                return false;
-            }
-
-            switch (type)
-            {
-            case 2:
-            case 3:
-            case 14:
-                Byte();
-                break;
-            case 4:
-            case 5:
-            case 6:
-            case 15:
-            case 16:
-            case 17:
-                Varint();
-                break;
-            case 7:
-                SkipBytes(4);
-                break;
-            case 8:
-                SkipBytes(8);
-                break;
-            case 9:
-            {
-                const uint64_t length = Varint();
-                if (ok && length <= data.size())
-                {
-                    SkipBytes(static_cast<size_t>(length));
-                }
-                break;
-            }
-            case 18:
-            {
-                const uint64_t units = Varint();
-                if (ok && units <= data.size())
-                {
-                    SkipBytes(static_cast<size_t>(units) * 2);
-                }
-                break;
-            }
-            case 10:
-                for (;;)
-                {
-                    uint16_t id = 0;
-                    int fieldType = 0;
-                    if (!ReadField(id, fieldType))
-                    {
-                        break;
-                    }
-                    if (!SkipValue(fieldType, depth + 1))
-                    {
-                        break;
-                    }
-                }
-                break;
-            case 11:
-            case 12:
-            {
-                const int elementType = Byte() & 0x1F;
-                const uint64_t count = Varint();
-                for (uint64_t i = 0; i < count && ok; ++i)
-                {
-                    SkipValue(elementType, depth + 1);
-                }
-                break;
-            }
-            case 13:
-            {
-                const int keyType = Byte() & 0x1F;
-                const int valueType = Byte() & 0x1F;
-                const uint64_t count = Varint();
-                for (uint64_t i = 0; i < count && ok; ++i)
-                {
-                    SkipValue(keyType, depth + 1);
-                    SkipValue(valueType, depth + 1);
-                }
-                break;
-            }
-            default:
-                ok = false;
-                break;
-            }
-            return ok;
-        }
-    };
-
-    struct NightLightState
-    {
-        bool parsed = false;
-        bool active = false;
-        uint64_t modified = 0;
-        size_t modifiedValueBegin = 0;
-        size_t modifiedValueEnd = 0;
-        size_t countBegin = 0;
-        size_t payloadBegin = 0;
-        size_t payloadEnd = 0;
-        size_t statusBegin = 0;
-        size_t statusEnd = 0;
-        uint64_t payloadCount = 0;
-    };
-
-    void WriteBondVarint(std::vector<BYTE>& out, uint64_t value)
-    {
-        do
-        {
-            BYTE byte = static_cast<BYTE>(value & 0x7F);
-            value >>= 7;
-            if (value != 0)
-            {
-                byte |= 0x80;
-            }
-            out.push_back(byte);
-        } while (value != 0);
-    }
-
-    NightLightState ParseNightLightState(const std::vector<BYTE>& data)
-    {
-        NightLightState state;
-        BondReader reader{data};
-        if (reader.Byte() != 0x43 || reader.Byte() != 0x42 ||
-            reader.Byte() != 0x01 || reader.Byte() != 0x00)
-        {
-            return state;
-        }
-
-        uint16_t id = 0;
-        int type = 0;
-        while (reader.ReadField(id, type))
-        {
-            if (id != 1 || type != 10)
-            {
-                if (!reader.SkipValue(type, 0))
-                {
-                    return state;
-                }
-                continue;
-            }
-
-            uint16_t containerId = 0;
-            int containerType = 0;
-            while (reader.ReadField(containerId, containerType))
-            {
-                if (containerId == 0 && containerType == 6)
-                {
-                    state.modifiedValueBegin = reader.pos;
-                    state.modified = reader.Varint();
-                    state.modifiedValueEnd = reader.pos;
-                    continue;
-                }
-
-                if (containerId != 1 || containerType != 10)
-                {
-                    if (!reader.SkipValue(containerType, 0))
-                    {
-                        return state;
-                    }
-                    continue;
-                }
-
-                uint16_t wrapperId = 0;
-                int wrapperType = 0;
-                while (reader.ReadField(wrapperId, wrapperType))
-                {
-                    if (wrapperId != 1 || wrapperType != 11)
-                    {
-                        if (!reader.SkipValue(wrapperType, 0))
-                        {
-                            return state;
-                        }
-                        continue;
-                    }
-
-                    const int elementType = reader.Byte() & 0x1F;
-                    if (elementType != 14)
-                    {
-                        return state;
-                    }
-                    state.countBegin = reader.pos;
-                    state.payloadCount = reader.Varint();
-                    state.payloadBegin = reader.pos;
-                    if (!reader.ok || state.payloadCount > data.size())
-                    {
-                        return state;
-                    }
-                    state.payloadEnd = state.payloadBegin + static_cast<size_t>(state.payloadCount);
-                    if (state.payloadEnd > data.size())
-                    {
-                        return state;
-                    }
-                    reader.pos = state.payloadEnd;
-                }
-            }
-            break;
-        }
-
-        if (!reader.ok || state.payloadBegin == 0)
-        {
-            return state;
-        }
-
-        BondReader payload{data};
-        payload.pos = state.payloadBegin;
-        if (payload.Byte() != 0x43 || payload.Byte() != 0x42 ||
-            payload.Byte() != 0x01 || payload.Byte() != 0x00)
-        {
-            return state;
-        }
-
-        uint16_t payloadId = 0;
-        int payloadType = 0;
-        if (payload.ReadField(payloadId, payloadType) &&
-            payloadId == 0 && payloadType == 16)
-        {
-            state.active = true;
-            state.statusBegin = state.payloadBegin + 4;
-            payload.Varint();
-            state.statusEnd = payload.pos;
-        }
-        else if (!payload.ok)
-        {
-            return state;
-        }
-
-        state.parsed = true;
-        return state;
-    }
-
     bool DisableSystemNightLight()
     {
         std::vector<BYTE> data;
@@ -3740,165 +3436,21 @@ namespace
             return false;
         }
 
-        const NightLightState state = ParseNightLightState(data);
-        if (!state.parsed || !state.active)
-        {
-            return false;
-        }
-
-        const size_t removed = state.statusEnd - state.statusBegin;
-        if (removed == 0 || removed > state.payloadCount)
-        {
-            return false;
-        }
-
-        uint64_t modified = state.modified + 2;
-        const uint64_t now = static_cast<uint64_t>(std::time(nullptr));
-        if (now > modified)
-        {
-            modified = now;
-        }
-
         std::vector<BYTE> output;
-        output.reserve(data.size() - removed + 2);
-        output.insert(output.end(), data.begin(), data.begin() + state.modifiedValueBegin);
-        WriteBondVarint(output, modified);
-        output.insert(output.end(), data.begin() + state.modifiedValueEnd, data.begin() + state.countBegin);
-        WriteBondVarint(output, state.payloadCount - removed);
-        output.insert(output.end(), data.begin() + state.payloadBegin, data.begin() + state.statusBegin);
-        output.insert(output.end(), data.begin() + state.statusEnd, data.begin() + state.payloadEnd);
-        output.insert(output.end(), data.begin() + state.payloadEnd, data.end());
+        if (!sdr::night_light::BuildDisabledState(
+                data,
+                static_cast<uint64_t>(std::time(nullptr)),
+                output))
+        {
+            return false;
+        }
         return WriteBinary(kNightLightStateKey, L"Data", output);
     }
 
-    double SrgbToLinear(double value)
-    {
-        return value <= 0.04045 ? value / 12.92
-                                : std::pow((value + 0.055) / 1.055, 2.4);
-    }
-
-    double LinearToSrgb(double value)
-    {
-        value = std::clamp(value, 0.0, 1.0);
-        return value <= 0.0031308 ? value * 12.92
-                                  : 1.055 * std::pow(value, 1.0 / 2.4) - 0.055;
-    }
-
-    // 黑体色温的 CIE 1931 色度坐标（Kim et al. 拟合，覆盖 1667K-25000K）。
-    void PlanckianChromaticity(double kelvin, double& x, double& y)
-    {
-        const double t2 = kelvin * kelvin;
-        const double t3 = t2 * kelvin;
-        if (kelvin <= 4000.0)
-        {
-            x = -0.2661239e9 / t3 - 0.2343589e6 / t2 + 0.8776956e3 / kelvin + 0.179910;
-        }
-        else
-        {
-            x = -3.0258469e9 / t3 + 2.1070379e6 / t2 + 0.2226347e3 / kelvin + 0.240390;
-        }
-
-        const double x2 = x * x;
-        const double x3 = x2 * x;
-        if (kelvin <= 2222.0)
-        {
-            y = -1.1063814 * x3 - 1.34811020 * x2 + 2.18555832 * x - 0.20219683;
-        }
-        else if (kelvin <= 4000.0)
-        {
-            y = -0.9549476 * x3 - 1.37418593 * x2 + 2.09137015 * x - 0.16748867;
-        }
-        else
-        {
-            y = 3.0817580 * x3 - 5.87338670 * x2 + 3.75112997 * x - 0.37001483;
-        }
-    }
-
-    // 线性光下的通道增益，以 6500K 为基准（6500K = 1,1,1），最大通道归一化为 1。
-    void KelvinLinearGains(double kelvin, double gains[3])
-    {
-        auto toRgb = [](double x, double y, double rgb[3])
-        {
-            const double X = x / y;
-            const double Z = (1.0 - x - y) / y;
-            rgb[0] = 3.2404542 * X - 1.5371385 - 0.4985314 * Z;
-            rgb[1] = -0.9692660 * X + 1.8760108 + 0.0415560 * Z;
-            rgb[2] = 0.0556434 * X - 0.2040259 + 1.0572252 * Z;
-        };
-
-        double targetX = 0.0;
-        double targetY = 0.0;
-        double baseX = 0.0;
-        double baseY = 0.0;
-        PlanckianChromaticity(kelvin, targetX, targetY);
-        PlanckianChromaticity(6500.0, baseX, baseY);
-
-        double target[3]{};
-        double base[3]{};
-        toRgb(targetX, targetY, target);
-        toRgb(baseX, baseY, base);
-
-        for (int channel = 0; channel < 3; ++channel)
-        {
-            gains[channel] = base[channel] > 0.0 ? target[channel] / base[channel] : 1.0;
-        }
-        const double maximum = std::max({gains[0], gains[1], gains[2]});
-        if (maximum > 0.0)
-        {
-            for (int channel = 0; channel < 3; ++channel)
-            {
-                gains[channel] /= maximum;
-            }
-        }
-    }
-
-    // 滑块 0-100 -> 6500K..3400K。用 mired 线性插值，冷暖变化更均匀。
-    // 更暖的色温（3000K 以下）会被 SetDeviceGammaRamp 的单通道上限拒绝，这是 API 硬限制。
-    double KelvinForLevel(double level)
-    {
-        const double t = std::clamp(level, 0.0, 100.0) / 100.0;
-        const double startMired = 1.0e6 / 6500.0;
-        const double endMired = 1.0e6 / 3400.0;
-        return 1.0e6 / (startMired + (endMired - startMired) * t);
-    }
-
+    // 护眼模式的色温与 Ramp 计算在 color_temp.h/.cpp；这里只负责接入当前的全局设置。
     void BuildWarmRamp(const WORD* base, double level, WORD ramp[3][256])
     {
-        double gains[3] = {1.0, 1.0, 1.0};
-        if (level > 0.0)
-        {
-            KelvinLinearGains(KelvinForLevel(level), gains);
-        }
-
-        auto build = [&](bool dither, WORD out[3][256])
-        {
-            for (int channel = 0; channel < 3; ++channel)
-            {
-                double carry = 0.0;
-                WORD previous = 0;
-                for (int i = 0; i < 256; ++i)
-                {
-                    const double source = base ? base[channel * 256 + i] / 65535.0 : i / 255.0;
-                    // 在 sRGB 线性域缩放，再编码回去，色相随亮度保持稳定。
-                    const double linear = SrgbToLinear(source);
-                    const double scaled = std::clamp(linear * gains[channel], 0.0, 1.0);
-                    // 1D 误差扩散：把 16 位量化误差摊给下一个节点，减少长平台段
-                    // （映射到 8 位输出时就是渐变里的色带）。可在右键菜单里关闭。
-                    const double ideal = LinearToSrgb(scaled) * 65535.0 + carry;
-                    const double clamped = std::clamp(ideal, 0.0, 65535.0);
-                    WORD value = static_cast<WORD>(std::lround(clamped));
-                    carry = dither ? clamped - value : 0.0;
-                    if (value < previous)
-                    {
-                        value = previous;
-                    }
-                    previous = value;
-                    out[channel][i] = value;
-                }
-            }
-        };
-
-        build(g.lutDither, ramp);
+        sdr::color::BuildWarmRamp(base, level, g.lutDither, ramp);
     }
 
     void RestoreGammaRamps()
@@ -4231,7 +3783,7 @@ namespace
         }
 
         double gains[3] = {1.0, 1.0, 1.0};
-        KelvinLinearGains(KelvinForLevel(g.eyeCareLevel), gains);
+        sdr::color::KelvinLinearGains(sdr::color::KelvinForLevel(g.eyeCareLevel), gains);
 
         bool adopted = false;
         for (GammaBase& base : g.gammaBases)
@@ -4247,10 +3799,10 @@ namespace
                 for (int i = 0; i < 256; ++i)
                 {
                     // 反向：先线性化当前暖色 Ramp，除以增益，再编码回去。
-                    const double warmLinear = SrgbToLinear(base.ramp[channel][i] / 65535.0);
+                    const double warmLinear = sdr::color::SrgbToLinear(base.ramp[channel][i] / 65535.0);
                     const double baseLinear = std::clamp(
                         warmLinear / std::max(0.05, gains[channel]), 0.0, 1.0);
-                    const double baseEncoded = LinearToSrgb(baseLinear);
+                    const double baseEncoded = sdr::color::LinearToSrgb(baseLinear);
                     base.ramp[channel][i] = static_cast<WORD>(
                         std::clamp<long>(std::lround(baseEncoded * 65535.0), 0, 65535));
                 }
@@ -4264,6 +3816,7 @@ namespace
     {
         if (DisableSystemNightLight())
         {
+            sdr::log::Info(L"已关闭系统夜间模式，避免与护眼模式叠加");
             Sleep(90);
             CaptureGammaDevices();
         }
@@ -4345,6 +3898,7 @@ namespace
         CancelEyeCareFade();
         g.eyeCare = !g.eyeCare;
         SaveEyeCareSettings();
+        sdr::log::Info(L"护眼模式：%ls（强度 %d%%）", g.eyeCare ? L"开启" : L"关闭", g.eyeCareLevel);
         if (g.eyeCare)
         {
             ActivateEyeCare(true, from);
@@ -4408,6 +3962,7 @@ namespace
     void BrightnessWriterLoop()
     {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        int lastFailedPercent = -1;
         for (;;)
         {
             SdrDisplay display;
@@ -4463,6 +4018,21 @@ namespace
                     kWriteResultMessage,
                     0,
                     static_cast<LPARAM>(percent));
+            }
+            if (!applied)
+            {
+                if (percent != lastFailedPercent)
+                {
+                    sdr::log::Warn(
+                        L"亮度写入失败：显示器=%ls 目标=%d%%",
+                        display.friendlyName.c_str(),
+                        percent);
+                    lastFailedPercent = percent;
+                }
+            }
+            else
+            {
+                lastFailedPercent = -1;
             }
 
             // 写 SDR 白点会顺带把显示器 Gamma 重置成系统默认，护眼暖色因此丢失。
@@ -9289,6 +8859,7 @@ namespace
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 {
     g.instance = instance;
+    sdr::log::Info(L"启动 SdrTray（pid=%lu）", GetCurrentProcessId());
     Gdiplus::GdiplusStartupInput gdiplusInput;
     ULONG_PTR gdiplusToken = 0;
     g.gdiplusReady =
@@ -9318,6 +8889,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (singleInstance && GetLastError() == ERROR_ALREADY_EXISTS)
     {
         // 自启可能同时命中计划任务和 Run 键：后来的后台实例直接退出，不弹面板。
+        sdr::log::Info(L"已有实例在运行，本次启动退出（pid=%lu）", GetCurrentProcessId());
         if (!IsBackgroundLaunch())
         {
             ActivateExistingInstance();
@@ -9348,6 +8920,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     if (!RegisterWindowClass())
     {
+        sdr::log::Error(L"注册窗口类失败（GetLastError=%lu）", GetLastError());
         if (singleInstance)
         {
             CloseHandle(singleInstance);
@@ -9371,6 +8944,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     if (!g.window)
     {
+        sdr::log::Error(L"创建主窗口失败（GetLastError=%lu）", GetLastError());
         if (singleInstance)
         {
             CloseHandle(singleInstance);
@@ -9394,6 +8968,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     StartBrightnessWriter();
     RefreshDisplays();
     LoadEyeCareSettings();
+    sdr::log::Info(
+        L"初始化完成：显示器 %llu 个，护眼=%ls（强度 %d%%）",
+        static_cast<unsigned long long>(g.displays.size()),
+        g.eyeCare ? L"开" : L"关",
+        g.eyeCareLevel);
     // 直接捕获当前 Ramp（可能已是上次退出保留的暖色），再按需校正本底并沿用。
     CaptureGammaDevices();
     ApplyEyeCareOnLaunch();
@@ -9444,5 +9023,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         Gdiplus::GdiplusShutdown(gdiplusToken);
     }
 
+    sdr::log::Info(L"退出 SdrTray");
     return static_cast<int>(message.wParam);
 }

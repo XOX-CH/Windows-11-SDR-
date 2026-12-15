@@ -16,46 +16,9 @@ New-Item -ItemType Directory -Force $obj, $bin | Out-Null
 
 # vcvars64.bat shells out to reg.exe, which locked-down environments block,
 # so the build environment is assembled directly from vswhere + the SDK folders.
-$pf86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
-$vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
-if (-not (Test-Path $vswhere)) {
-    throw "vswhere.exe not found at $vswhere"
-}
-
-$vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if (-not $vsPath) { throw 'MSVC C++ build tools not found.' }
-$vsPath = $vsPath.Trim()
-
-$toolset = Get-ChildItem (Join-Path $vsPath 'VC\Tools\MSVC') -Directory |
-    Sort-Object { [version]$_.Name } -Descending |
-    Select-Object -First 1
-if (-not $toolset) { throw 'MSVC toolset not found.' }
-
-$sdkRoot = Join-Path $pf86 'Windows Kits\10'
-$sdkVersion = Get-ChildItem (Join-Path $sdkRoot 'Include') -Directory |
-    Where-Object { $_.Name -match '^10\.' } |
-    Sort-Object { [version]$_.Name } -Descending |
-    Select-Object -First 1
-if (-not $sdkVersion) { throw 'Windows SDK not found.' }
-
-$binDir = Join-Path $toolset.FullName 'bin\Hostx64\x64'
-if (-not (Test-Path (Join-Path $binDir 'cl.exe'))) { throw "cl.exe not found under $binDir" }
-
-$sdkInc = Join-Path $sdkRoot "Include\$($sdkVersion.Name)"
-$sdkLib = Join-Path $sdkRoot "Lib\$($sdkVersion.Name)"
-$env:INCLUDE = @(
-    (Join-Path $toolset.FullName 'include'),
-    (Join-Path $sdkInc 'ucrt'),
-    (Join-Path $sdkInc 'um'),
-    (Join-Path $sdkInc 'shared'),
-    (Join-Path $sdkInc 'winrt')
-) -join ';'
-$env:LIB = @(
-    (Join-Path $toolset.FullName 'lib\x64'),
-    (Join-Path $sdkLib 'ucrt\x64'),
-    (Join-Path $sdkLib 'um\x64')
-) -join ';'
-$env:PATH = "$binDir;$env:PATH"
+. (Join-Path $root 'tools\msvc_env.ps1')
+$msvc = Initialize-MsvcEnvironment
+$sdkRoot = $msvc.SdkRoot
 
 $common = @('/nologo', '/c', '/O2', '/GL', '/MT', '/EHsc', '/std:c++20', '/W4', '/permissive-', '/utf-8', '/DUNICODE', '/D_UNICODE')
 
@@ -73,9 +36,23 @@ try {
     & cl.exe @common /I $src /Fo"$obj\monitor_ddc.obj" "$src\monitor_ddc.cpp"
     if ($LASTEXITCODE -ne 0) { throw "cl monitor_ddc failed: $LASTEXITCODE" }
 
+    & cl.exe @common /I $src /Fo"$obj\color_temp.obj" "$src\color_temp.cpp"
+    if ($LASTEXITCODE -ne 0) { throw "cl color_temp failed: $LASTEXITCODE" }
+
+    & cl.exe @common /I $src /Fo"$obj\night_light.obj" "$src\night_light.cpp"
+    if ($LASTEXITCODE -ne 0) { throw "cl night_light failed: $LASTEXITCODE" }
+
+    & cl.exe @common /I $src /Fo"$obj\ddc_caps.obj" "$src\ddc_caps.cpp"
+    if ($LASTEXITCODE -ne 0) { throw "cl ddc_caps failed: $LASTEXITCODE" }
+
+    & cl.exe @common /I $src /Fo"$obj\sdr_log.obj" "$src\sdr_log.cpp"
+    if ($LASTEXITCODE -ne 0) { throw "cl sdr_log failed: $LASTEXITCODE" }
+
     & link.exe /nologo /LTCG /OPT:REF /OPT:ICF /MACHINE:X64 /SUBSYSTEM:WINDOWS /MANIFEST:NO `
         /OUT:"$bin\SdrTray.exe" `
-        "$obj\display_config.obj" "$obj\main.obj" "$obj\monitor_ddc.obj" "$obj\app.res" `
+        "$obj\display_config.obj" "$obj\main.obj" "$obj\monitor_ddc.obj" `
+        "$obj\color_temp.obj" "$obj\night_light.obj" "$obj\ddc_caps.obj" "$obj\sdr_log.obj" `
+        "$obj\app.res" `
         user32.lib gdi32.lib msimg32.lib shell32.lib advapi32.lib dwmapi.lib shcore.lib ole32.lib dxva2.lib
     if ($LASTEXITCODE -ne 0) { throw "link failed: $LASTEXITCODE" }
 }
