@@ -107,6 +107,14 @@ namespace sdr::app
     }
 
 
+    // 实时画面已由 DwmpSDRToHdrBoost 呈现时，落盘只需 finalValue=0（仅更新系统值，无卡顿）；
+    // 没有可用 Boost 的机器才需要 finalValue=1 让系统真正应用亮度。
+    BYTE InteractiveCommitFinalValue()
+    {
+        return (g.dwmBoost && g.currentMonitor) ? 0 : 1;
+    }
+
+
     void InitializeLiveBoost()
     {
         HMODULE dwmapi = GetModuleHandleW(L"dwmapi.dll");
@@ -211,6 +219,7 @@ namespace sdr::app
             std::lock_guard<std::mutex> lock(g.writerMutex);
             g.writerDisplay = display;
             g.writerPercent = std::clamp(percent, 0, 100);
+            g.writerLastQueuedPercent = g.writerPercent;
             g.writerFinalValue = finalValue;
             g.writerHasWork = true;
         }
@@ -227,13 +236,13 @@ namespace sdr::app
 
         percent = std::clamp(percent, 0, 100);
         g.sliderVisualPercent = static_cast<float>(percent);
-        ApplyLiveBoost(g.sliderVisualPercent);
+        const bool liveBoosted = ApplyLiveBoost(g.sliderVisualPercent);
         if (percent != g.percent)
         {
             g.percent = percent;
             g.whiteLevel = SdrDisplayService::PercentToWhiteLevel(percent);
             g.settingError = false;
-            QueueBrightnessWrite(percent, 1);
+            QueueBrightnessWrite(percent, liveBoosted ? 0 : 1);
         }
 
         if (updateTooltip)
@@ -320,9 +329,9 @@ namespace sdr::app
                 lastFailedPercent = -1;
             }
 
-            // 写 SDR 白点会顺带把显示器 Gamma 重置成系统默认，护眼暖色因此丢失。
-            // 立即进入守护循环，重置一发生就写回，避免可感知的闪烁。
-            if (applied && g.eyeCare)
+            // 写 SDR 白点（finalValue=1 完整应用路径）可能顺带把显示器 Gamma 重置成
+            // 系统默认，护眼暖色因此丢失；finalValue=0 仅更新系统值，不触碰合成管线。
+            if (applied && g.eyeCare && finalValue != 0)
             {
                 GuardAppliedRamp();
             }
@@ -369,11 +378,30 @@ namespace sdr::app
         }
 
         bool failed = false;
-        for (const SdrDisplay& display : g.displays)
+        for (size_t i = 0; i < g.displays.size(); ++i)
         {
+            const SdrDisplay& display = g.displays[i];
             int appliedPercent = g.percent;
             UINT32 appliedLevel = g.whiteLevel;
-            if (!g.displayService.SetPercent(display, g.percent, appliedPercent, appliedLevel, false, 1))
+
+            // 每块屏先套用轻量实时 Boost 呈现画面，再以 finalValue=0 持久化，
+            // 避免 finalValue=1 触发的全局 ~300ms 合成停顿。
+            HMONITOR monitor = (static_cast<int>(i) == g.currentDisplay)
+                ? g.currentMonitor
+                : FindDisplayMonitor(display.gdiName);
+            bool boosted = false;
+            if (g.dwmBoost && monitor)
+            {
+                const double boost = 1.0 + std::clamp(g.percent, 0, 100) * 0.05;
+                boosted = SUCCEEDED(g.dwmBoost(monitor, boost));
+            }
+            if (!g.displayService.SetPercent(
+                    display,
+                    g.percent,
+                    appliedPercent,
+                    appliedLevel,
+                    false,
+                    boosted ? 0 : 1))
             {
                 failed = true;
             }

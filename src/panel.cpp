@@ -179,6 +179,10 @@ namespace sdr::app
         {
             return true;
         }
+        if (g.eyeCareApplyPending)
+        {
+            return true;
+        }
         if (g.eyeSwitchAnimating)
         {
             return true;
@@ -374,6 +378,17 @@ namespace sdr::app
         if (mainDirty)
         {
             InvalidateUi();
+        }
+
+        // 拖动色温滑块时每帧最多写一次 Gamma Ramp（160Hz 下约 6ms 一次），
+        // 替代过去每个 WM_MOUSEMOVE 都同步重建并写 LUT 的做法。
+        if (g.eyeCareApplyPending)
+        {
+            g.eyeCareApplyPending = false;
+            if (g.eyeCare)
+            {
+                ApplyEyeCareRamp();
+            }
         }
 
         g.uiFrameActive.store(HasActiveUiAnimations());
@@ -876,6 +891,18 @@ namespace sdr::app
     }
 
 
+    void FlushTrayTooltip()
+    {
+        if (!g.trayAdded)
+        {
+            return;
+        }
+        wcsncpy_s(g.notifyData.szTip, g.trayTooltip.c_str(), _TRUNCATE);
+        g.notifyData.uFlags = NIF_TIP | NIF_SHOWTIP;
+        Shell_NotifyIconW(NIM_MODIFY, &g.notifyData);
+    }
+
+
     void UpdateTrayTooltip()
     {
         if (g.hasHdr && g.currentDisplay >= 0 &&
@@ -916,11 +943,14 @@ namespace sdr::app
             g.trayTooltip += L"…";
         }
 
-        if (g.trayAdded)
+        if (g.trayAdded && g.window)
         {
-            wcsncpy_s(g.notifyData.szTip, g.trayTooltip.c_str(), _TRUNCATE);
-            g.notifyData.uFlags = NIF_TIP | NIF_SHOWTIP;
-            Shell_NotifyIconW(NIM_MODIFY, &g.notifyData);
+            // Shell_NotifyIconW 是同步 Shell IPC，可能阻塞数十毫秒；合并到定时器里更新，
+            // 避免松手瞬间的提示刷新拖住 UI 线程和滑动动画。
+            if (wcscmp(g.notifyData.szTip, g.trayTooltip.c_str()) != 0)
+            {
+                SetTimer(g.window, kTooltipTimerId, kTooltipDelayMs, nullptr);
+            }
         }
     }
 
@@ -1698,11 +1728,21 @@ namespace sdr::app
         g.eyeSwitchVisual = g.eyeCare ? 1.0f : 0.0f;
         if (g.dragging)
         {
+            const bool brightnessDrag = g.dragPart == PartSlider;
             ReleaseCapture();
             g.dragging = false;
             g.dragPart = PartNone;
-            QueueBrightnessWrite(g.percent, 1);
-            SaveEyeCareSettings();
+            if (brightnessDrag)
+            {
+                if (g.writerLastQueuedPercent != g.percent)
+                {
+                    QueueBrightnessWrite(g.percent, InteractiveCommitFinalValue());
+                }
+            }
+            else
+            {
+                CommitPendingEyeCare();
+            }
         }
 
         g.isOpen = false;
@@ -1780,10 +1820,12 @@ namespace sdr::app
         {
             ReleaseCapture();
             g.dragging = false;
+            g.dragPart = PartNone;
         }
+        CommitPendingEyeCare();
         if (g.hasHdr)
         {
-            QueueBrightnessWrite(g.percent, 1);
+            QueueBrightnessWrite(g.percent, InteractiveCommitFinalValue());
         }
         UnregisterHotkeys();
         RemoveTrayIcon();
@@ -2164,17 +2206,34 @@ namespace sdr::app
 
     void OnLeftButtonUp()
     {
-        if (g.dragging)
+        if (!g.dragging)
         {
-            g.dragging = false;
-            g.dragPart = PartNone;
-            ReleaseCapture();
-            QueueBrightnessWrite(g.percent, 1);
-            SaveEyeCareSettings();
-            UpdateTrayTooltip();
-            UpdatePartAnimations();
-            InvalidateUi();
+            return;
         }
+
+        const int dragPart = g.dragPart;
+        g.dragging = false;
+        g.dragPart = PartNone;
+        ReleaseCapture();
+
+        if (dragPart == PartSlider)
+        {
+            // 只在最终档位还没排队时才补写，避免与拖动中的实时写入重复触发白点重置。
+            if (g.writerLastQueuedPercent != g.percent)
+            {
+                QueueBrightnessWrite(g.percent, InteractiveCommitFinalValue());
+            }
+        }
+        else if (dragPart == PartWarmth)
+        {
+            // 色温拖动不写 SDR 白点：写入会重置显示器 Gamma，触发守护线程修复，
+            // 正是松手后卡顿/闪烁的来源。这里只落定最后一次档位并保存设置。
+            CommitPendingEyeCare();
+        }
+
+        UpdateTrayTooltip();
+        UpdatePartAnimations();
+        InvalidateUi();
     }
 
 
@@ -2341,6 +2400,11 @@ namespace sdr::app
                 KillTimer(window, kProfileApplyTimerId);
                 // 显示器断电后会重置 DDC 设置，开机/重新连接后把用户配置写回去。
                 g.ddcService.ApplySavedProfiles();
+            }
+            else if (wParam == kTooltipTimerId)
+            {
+                KillTimer(window, kTooltipTimerId);
+                FlushTrayTooltip();
             }
             else if (wParam == kTrayPromoteTimerId)
             {

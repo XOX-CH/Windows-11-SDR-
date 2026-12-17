@@ -56,6 +56,13 @@ namespace sdr::app
             : (g.eyeCare
                    ? std::clamp(static_cast<double>(g.eyeCareLevel), 0.0, 100.0)
                    : 0.0);
+
+        std::vector<AppliedRamp> previous;
+        {
+            std::lock_guard<std::mutex> lock(g.rampMutex);
+            previous = g.appliedRamps;
+        }
+
         std::vector<AppliedRamp> snapshot;
         snapshot.reserve(g.gammaBases.size());
 
@@ -86,11 +93,26 @@ namespace sdr::app
                 BuildWarmRamp(base.valid ? &base.ramp[0][0] : nullptr, level, applied.ramp);
             }
 
-            HDC dc = CreateDCW(nullptr, applied.device.c_str(), nullptr, nullptr);
-            if (dc)
+            // 档位未变（淡变取整、滑块在同一像素内抖动）时跳过 GDI 写入。
+            bool unchanged = false;
+            for (const AppliedRamp& old : previous)
             {
-                SetDeviceGammaRamp(dc, &applied.ramp[0][0]);
-                DeleteDC(dc);
+                if (old.device == applied.device &&
+                    std::memcmp(old.ramp, applied.ramp, sizeof(applied.ramp)) == 0)
+                {
+                    unchanged = true;
+                    break;
+                }
+            }
+
+            if (!unchanged)
+            {
+                HDC dc = CreateDCW(nullptr, applied.device.c_str(), nullptr, nullptr);
+                if (dc)
+                {
+                    SetDeviceGammaRamp(dc, &applied.ramp[0][0]);
+                    DeleteDC(dc);
+                }
             }
             snapshot.push_back(std::move(applied));
         }
@@ -196,6 +218,7 @@ namespace sdr::app
     // 启动/开关时缓慢变暖，按显示器刷新率逐帧过渡。
     void StartEyeCareFade(float from, float to, int durationMs)
     {
+        g.eyeCareApplyPending = false;
         if (!g.window || durationMs <= 0)
         {
             ApplyEyeCareRamp(to);
@@ -251,11 +274,12 @@ namespace sdr::app
     }
 
 
-    // 亮度写入后 Windows 会在几十毫秒内把 Gamma 重置回默认。这里以 1ms 间隔
-    // 轮询，一旦发现被重置就立刻写回，闪烁只剩不到一帧。
+    // 亮度写入后 Windows 可能在短时间内把 Gamma 重置回默认。这里先紧贴检查修复，
+    // 再以稀疏间隔做短暂守护。注意每次 GetDeviceGammaRamp 实测约 0.35ms 且走内核
+    // GDI，密集轮询会持续抢占合成器导致松手后整屏掉帧，所以窗口和频率都要克制。
     void GuardAppliedRamp()
     {
-        if (!g.eyeCare)
+        if (!g.eyeCare || g.eyeCareLevel <= 0)
         {
             return;
         }
@@ -264,6 +288,10 @@ namespace sdr::app
         {
             HDC dc = nullptr;
             WORD ramp[3][256]{};
+            // 写入后的实际回读值：显示驱动常把 16 位 LUT 量化到 10/12 位，
+            // 直接用目标值与回读比较会永远“不相等”，导致每轮都重复写 LUT。
+            WORD expected[3][256]{};
+            bool readFailed = false;
         };
 
         std::vector<Target> targets;
@@ -279,11 +307,13 @@ namespace sdr::app
                 Target target;
                 target.dc = dc;
                 std::memcpy(target.ramp, applied.ramp, sizeof(target.ramp));
+                std::memcpy(target.expected, applied.ramp, sizeof(target.expected));
                 targets.push_back(target);
             }
         }
 
-        const ULONGLONG deadline = GetTickCount64() + 300;
+        const ULONGLONG started = GetTickCount64();
+        const ULONGLONG deadline = started + 100;
         ULONGLONG repairedAt = 0;
         while (GetTickCount64() < deadline)
         {
@@ -301,14 +331,35 @@ namespace sdr::app
             }
 
             bool repaired = false;
-            for (const Target& target : targets)
+            for (Target& target : targets)
             {
                 WORD current[3][256]{};
-                if (!GetDeviceGammaRamp(target.dc, &current[0][0]) ||
-                    std::memcmp(current, target.ramp, sizeof(current)) != 0)
+                if (!GetDeviceGammaRamp(target.dc, &current[0][0]))
+                {
+                    // 驱动读不到 LUT 时只尝试补写一次，避免每轮盲目重写。
+                    if (!target.readFailed)
+                    {
+                        target.readFailed = true;
+                        SetDeviceGammaRamp(
+                            target.dc, const_cast<WORD*>(&target.ramp[0][0]));
+                        repaired = true;
+                    }
+                    continue;
+                }
+                if (std::memcmp(current, target.expected, sizeof(current)) != 0)
                 {
                     SetDeviceGammaRamp(
                         target.dc, const_cast<WORD*>(&target.ramp[0][0]));
+                    // 写回后以实际回读值为基线，避免因驱动量化造成反复重写。
+                    WORD actual[3][256]{};
+                    if (GetDeviceGammaRamp(target.dc, &actual[0][0]))
+                    {
+                        std::memcpy(target.expected, actual, sizeof(target.expected));
+                    }
+                    else
+                    {
+                        std::memcpy(target.expected, target.ramp, sizeof(target.expected));
+                    }
                     repaired = true;
                 }
             }
@@ -318,13 +369,21 @@ namespace sdr::app
             {
                 repairedAt = now;
             }
-            else if (repairedAt != 0 && now - repairedAt > 60)
+            else if (repairedAt != 0 && now - repairedAt > 20)
             {
-                // 重置已抓到并写回，再多守 60ms 防二次重置即可。
+                // 写回后确认 20ms 未被再次重置就退出守护。
                 break;
             }
-            // 高密度轮询，把“被重置”到“写回”的间隔压到 1ms 以内。
-            SwitchToThread();
+
+            // 前 8ms 连续确认保证低延迟修复；之后按 4ms 间隔稀疏轮询，总窗口 100ms。
+            if (now - started < 8 && (repairedAt == 0 || now - repairedAt < 4))
+            {
+                SwitchToThread();
+            }
+            else
+            {
+                Sleep(4);
+            }
         }
 
         for (const Target& target : targets)
@@ -490,8 +549,10 @@ namespace sdr::app
     void ToggleEyeCare()
     {
         const float from = CurrentEyeCareLevel();
+        g.eyeCareApplyPending = false;
         CancelEyeCareFade();
         g.eyeCare = !g.eyeCare;
+        g.eyeCareLevelDirty = false;
         SaveEyeCareSettings();
         sdr::log::Info(L"护眼模式：%ls（强度 %d%%）", g.eyeCare ? L"开启" : L"关闭", g.eyeCareLevel);
         if (g.eyeCare)
@@ -518,14 +579,44 @@ namespace sdr::app
         }
 
         g.eyeCareLevel = percent;
+        g.eyeCareLevelDirty = true;
         CancelEyeCareFade();
-        ApplyEyeCareRamp();
-        if (!g.dragging)
+        if (g.dragging)
         {
+            // 拖动期间只登记目标档位，由 UI 帧线程按显示帧合并写 Ramp，
+            // 避免高频鼠标消息在 UI 线程反复重建并同步写 Gamma。
+            g.eyeCareApplyPending = true;
+            KickUiAnimations();
+        }
+        else
+        {
+            g.eyeCareApplyPending = false;
+            ApplyEyeCareRamp();
+            g.eyeCareLevelDirty = false;
+            SaveEyeCareSettings();
+            // 拖动期间不逐条刷新托盘提示（同步 Shell IPC），松手时统一更新。
+            UpdateTrayTooltip();
+        }
+        InvalidateUi();
+    }
+
+
+    // 松手/隐藏/退出时落定尚未写入的档位与设置（只做一次 Ramp 写入，无循环等待）。
+    void CommitPendingEyeCare()
+    {
+        if (g.eyeCareApplyPending)
+        {
+            g.eyeCareApplyPending = false;
+            if (g.eyeCare)
+            {
+                ApplyEyeCareRamp();
+            }
+        }
+        if (g.eyeCareLevelDirty)
+        {
+            g.eyeCareLevelDirty = false;
             SaveEyeCareSettings();
         }
-        UpdateTrayTooltip();
-        InvalidateUi();
     }
 
 

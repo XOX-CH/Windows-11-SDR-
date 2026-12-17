@@ -108,6 +108,10 @@ namespace sdr::app
 
     constexpr UINT_PTR kProfileApplyTimerId = 7;
 
+    constexpr UINT_PTR kTooltipTimerId = 8;
+
+    constexpr int kTooltipDelayMs = 80;
+
     constexpr int kOpenAnimMs = 140;   // 与右键菜单一致
 
     constexpr int kCloseAnimMs = 140;
@@ -301,6 +305,9 @@ namespace sdr::app
 
         bool eyeCare = false;
         int eyeCareLevel = 50;
+        // 拖动色温滑块时先记状态、按显示帧合并写 Ramp，松手时再落盘。
+        bool eyeCareApplyPending = false;
+        bool eyeCareLevelDirty = false;
         bool textMaskMode = false;
 
         IDWriteFactory* dwriteFactory = nullptr;
@@ -390,6 +397,7 @@ namespace sdr::app
         bool writerGuard = false;
         SdrDisplay writerDisplay;
         int writerPercent = 0;
+        int writerLastQueuedPercent = -1;
         BYTE writerFinalValue = 1;
 
         HDC bufferDc = nullptr;
@@ -777,6 +785,7 @@ namespace sdr::app
     void InitializeLiveBoost();
     void RefreshDisplays();
     void QueueBrightnessWrite(int percent, BYTE finalValue);
+    BYTE InteractiveCommitFinalValue();
     void SetInteractivePercent(int percent, bool updateTooltip);
     bool DisableSystemNightLight();
     void BuildWarmRamp(const WORD* base, double level, WORD ramp[3][256]);
@@ -794,6 +803,7 @@ namespace sdr::app
     bool AdoptLeftoverWarmBases();
     void ActivateEyeCare(bool fadeIn = false, float fadeFrom = 0.0f);
     void SaveEyeCareSettings();
+    void CommitPendingEyeCare();
     void LoadEyeCareSettings();
     void ApplyEyeCareOnLaunch();
     void AnimateEyeSwitch();
