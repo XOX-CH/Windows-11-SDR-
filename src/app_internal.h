@@ -305,10 +305,13 @@ namespace sdr::app
 
         bool eyeCare = false;
         int eyeCareLevel = 50;
+        // 圆球位置用浮点视觉进度，避免 0-100 整数档位导致的 2px 级阶梯跳变。
+        float eyeCareVisualLevel = 50.0f;
         // 拖动色温滑块时先记状态、按显示帧合并写 Ramp，松手时再落盘。
         bool eyeCareApplyPending = false;
         bool eyeCareLevelDirty = false;
         bool textMaskMode = false;
+        float transparencyVisual = 0.0f;
 
         IDWriteFactory* dwriteFactory = nullptr;
         IDWriteGdiInterop* dwriteGdi = nullptr;

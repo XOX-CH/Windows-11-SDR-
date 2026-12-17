@@ -546,6 +546,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             kDefaultTransparency)),
         0,
         100);
+    g.transparencyVisual = static_cast<float>(g.transparency);
     g.lutDither = ReadDword(
         L"Software\\SdrBrightnessTray",
         L"LutDither",

@@ -744,10 +744,12 @@ namespace sdr::app
 
         const int warmTrackWidth = layout.warmTrack.right - layout.warmTrack.left;
         const int warmLevel = std::clamp(g.eyeCareLevel, 0, 100);
-        const int warmThumbX = layout.warmTrack.left + warmTrackWidth * warmLevel / 100;
+        const float warmVisual = std::clamp(g.eyeCareVisualLevel, 0.0f, 100.0f);
+        const int warmThumbX = layout.warmTrack.left +
+            static_cast<int>(std::lround(warmTrackWidth * warmVisual / 100.0));
         const int warmCenterY = (layout.warmTrack.top + layout.warmTrack.bottom) / 2;
 
-        if (g.eyeCare && warmLevel > 0)
+        if (g.eyeCare && warmVisual > 0.0f)
         {
             const int saved = SaveDC(dc);
             IntersectClipRect(

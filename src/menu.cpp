@@ -61,6 +61,7 @@ namespace sdr::app
     void SetTransparency(int percent, bool persist)
     {
         percent = std::clamp(percent, 0, 100);
+        g.transparencyVisual = static_cast<float>(percent);
         if (percent == g.transparency)
         {
             if (persist)
@@ -88,6 +89,46 @@ namespace sdr::app
         {
             UpdateAcrylicForTransparency(false);
         }
+    }
+
+
+    // 透明度拖动：圆球按连续浮点进度定位（与亮度/色温滑块一致），
+    // 整数百分比仅用于实际透明度与读数，避免 2px 一档的阶梯顿挫。
+    void SetTransparencyFromMouse(int mouseX)
+    {
+        const int width = menu.sliderTrack.right - menu.sliderTrack.left;
+        if (width <= 0)
+        {
+            return;
+        }
+        const int x = std::clamp(
+            mouseX,
+            static_cast<int>(menu.sliderTrack.left),
+            static_cast<int>(menu.sliderTrack.right));
+        const float visual = std::clamp(
+            static_cast<float>(x - menu.sliderTrack.left) * 100.0f /
+                static_cast<float>(width),
+            0.0f,
+            100.0f);
+        if (visual == g.transparencyVisual)
+        {
+            return;
+        }
+        g.transparencyVisual = visual;
+
+        const int percent = std::clamp(
+            static_cast<int>(std::lround(visual)), 0, 100);
+        if (percent != g.transparency)
+        {
+            g.transparency = percent;
+            if (menu.shown && menu.sliderIndex >= 0 &&
+                menu.sliderIndex < static_cast<int>(menu.items.size()))
+            {
+                menu.items[menu.sliderIndex].sliderValue = percent;
+            }
+        }
+        // 即使整数档位未变也要请求下一帧重绘圆球位置。
+        UpdateAcrylicForTransparency(false);
     }
 
 
@@ -140,7 +181,13 @@ namespace sdr::app
             x,
             static_cast<int>(menu.sliderTrack.left),
             static_cast<int>(menu.sliderTrack.right));
-        return std::clamp((clamped - static_cast<int>(menu.sliderTrack.left)) * 100 / width, 0, 100);
+        const float visual =
+            static_cast<float>(clamped - static_cast<int>(menu.sliderTrack.left)) *
+            100.0f / static_cast<float>(width);
+        return std::clamp(
+            static_cast<int>(std::lround(std::clamp(visual, 0.0f, 100.0f))),
+            0,
+            100);
     }
 
 
@@ -454,11 +501,12 @@ namespace sdr::app
             UiColor(g.sliderTrack, maskMode));
 
         const int trackWidth = menu.sliderTrack.right - menu.sliderTrack.left;
-        const int value = std::clamp(item.sliderValue, 0, 100);
-        const int thumbX = menu.sliderTrack.left + trackWidth * value / 100;
+        const float visual = std::clamp(g.transparencyVisual, 0.0f, 100.0f);
+        const int thumbX = menu.sliderTrack.left +
+            static_cast<int>(std::lround(trackWidth * visual / 100.0));
         const int centerY = (menu.sliderTrack.top + menu.sliderTrack.bottom) / 2;
 
-        if (value > 0)
+        if (visual > 0.0f)
         {
             const int saved = SaveDC(dc);
             IntersectClipRect(
@@ -951,7 +999,7 @@ namespace sdr::app
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (menu.draggingSlider && menu.sliderIndex >= 0)
             {
-                SetTransparency(MenuSliderValueFromX(point.x), false);
+                SetTransparencyFromMouse(point.x);
                 menu.hover = menu.sliderIndex;
                 return 0;
             }
@@ -998,7 +1046,7 @@ namespace sdr::app
                 menu.draggingSlider = true;
                 menu.hover = menu.sliderIndex;
                 SetCapture(window);
-                SetTransparency(MenuSliderValueFromX(point.x), false);
+                SetTransparencyFromMouse(point.x);
                 menu.sceneDirty = true;
                 InvalidateRect(window, nullptr, FALSE);
                 return 0;
@@ -1286,6 +1334,7 @@ namespace sdr::app
         EnsureMenuFonts(menu.dpi);
 
         menu.items = std::move(items);
+        g.transparencyVisual = static_cast<float>(g.transparency);
         HDC measureDc = GetDC(nullptr);
         MeasureMenu(measureDc);
         ReleaseDC(nullptr, measureDc);

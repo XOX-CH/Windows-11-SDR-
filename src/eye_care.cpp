@@ -498,6 +498,7 @@ namespace sdr::app
             static_cast<int>(ReadDword(L"Software\\SdrBrightnessTray", L"EyeCareLevel", 50)),
             0,
             100);
+        g.eyeCareVisualLevel = static_cast<float>(g.eyeCareLevel);
         g.eyeSwitchVisual = g.eyeCare ? 1.0f : 0.0f;
     }
 
@@ -591,6 +592,7 @@ namespace sdr::app
         else
         {
             g.eyeCareApplyPending = false;
+            g.eyeCareVisualLevel = static_cast<float>(percent);
             ApplyEyeCareRamp();
             g.eyeCareLevelDirty = false;
             SaveEyeCareSettings();
@@ -638,12 +640,16 @@ namespace sdr::app
             mouseX,
             static_cast<int>(layout.warmTrack.left),
             static_cast<int>(layout.warmTrack.right));
+        // 圆球按连续浮点进度定位（与亮度滑块一致），整数百分比只用于实际色温与读数。
+        g.eyeCareVisualLevel = std::clamp(
+            static_cast<float>(x - layout.warmTrack.left) * 100.0f /
+                static_cast<float>(width),
+            0.0f,
+            100.0f);
         const int percent = std::clamp(
-            static_cast<int>(std::lround(
-                static_cast<float>(x - layout.warmTrack.left) * 100.0f /
-                static_cast<float>(width))),
-            0,
-            100);
+            static_cast<int>(std::lround(g.eyeCareVisualLevel)), 0, 100);
         SetEyeCareLevel(percent);
+        // 整数档位未变时 SetEyeCareLevel 会提前返回，这里仍需重绘圆球位置。
+        InvalidateUi();
     }
 }
