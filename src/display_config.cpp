@@ -368,12 +368,32 @@ bool SdrDisplayService::SetPercent(
     percent = std::clamp(percent, 0, 100);
     const UINT32 requested = PercentToWhiteLevel(percent);
 
+    if (!SetWhiteLevel(display, requested, appliedWhiteLevel, finalValue))
+    {
+        return false;
+    }
+
+    appliedPercent = percent;
+    if (readBack && GetWhiteLevel(display, appliedWhiteLevel))
+    {
+        appliedPercent = WhiteLevelToPercent(appliedWhiteLevel);
+    }
+
+    return true;
+}
+
+bool SdrDisplayService::SetWhiteLevel(
+    const SdrDisplay& display,
+    UINT32 whiteLevel,
+    UINT32& appliedWhiteLevel,
+    BYTE finalValue) const
+{
     SET_SDR_WHITE_LEVEL request{};
     request.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(kDeviceInfoSetSdrWhiteLevel);
     request.header.size = sizeof(request);
     request.header.adapterId = display.adapterId;
     request.header.id = display.targetId;
-    request.whiteLevel = requested;
+    request.whiteLevel = whiteLevel;
     request.finalValue = finalValue;
 
     if (DisplayConfigSetDeviceInfo(&request.header) != ERROR_SUCCESS)
@@ -381,13 +401,7 @@ bool SdrDisplayService::SetPercent(
         return false;
     }
 
-    appliedPercent = percent;
-    appliedWhiteLevel = requested;
-    if (readBack && GetWhiteLevel(display, appliedWhiteLevel))
-    {
-        appliedPercent = WhiteLevelToPercent(appliedWhiteLevel);
-    }
-
+    appliedWhiteLevel = whiteLevel;
     return true;
 }
 

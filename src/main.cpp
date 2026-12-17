@@ -132,6 +132,12 @@ namespace sdr::app
 
     void RefreshDisplays()
     {
+        // 打开面板刷新显示器列表时，若亮度渐变仍在进行，保留动画进度和目标值，
+        // 避免把系统里正在过渡的中间白点误当成最终档位。
+        const bool keepFade = g.brightnessFadeActive;
+        const int fadeTarget = g.brightnessFadeTargetPercent;
+        const UINT32 fadeWhiteLevel = g.whiteLevel;
+
         std::wstring preferred = ReadString(L"Software\\SdrBrightnessTray", L"LastDisplay");
         if (preferred.empty() && g.currentDisplay >= 0 &&
             static_cast<size_t>(g.currentDisplay) < g.displays.size())
@@ -149,7 +155,10 @@ namespace sdr::app
             g.percent = 0;
             g.whiteLevel = 1000;
             g.sliderVisualPercent = 0.0f;
+            g.brightnessVisualPercent = 0.0f;
             g.currentMonitor = nullptr;
+            g.brightnessFadeActive = false;
+            g.brightnessFadeFromDrag = false;
             UpdateTrayTooltip();
             return;
         }
@@ -197,9 +206,20 @@ namespace sdr::app
             g.whiteLevel = 1000;
             g.settingError = true;
         }
-        g.sliderVisualPercent = static_cast<float>(g.percent);
+        if (keepFade)
+        {
+            g.brightnessFadeActive = true;
+            g.brightnessFadeTargetPercent = std::clamp(fadeTarget, 0, 100);
+            g.percent = g.brightnessFadeTargetPercent;
+            g.whiteLevel = fadeWhiteLevel;
+        }
+        else
+        {
+            g.sliderVisualPercent = static_cast<float>(g.percent);
+            g.brightnessVisualPercent = static_cast<float>(g.percent);
+        }
         UpdateCurrentMonitor();
-        ApplyLiveBoost(g.sliderVisualPercent);
+        ApplyLiveBoost(g.brightnessVisualPercent);
 
         SaveSelectedDisplayKey(g.displays[selected].devicePath);
         UpdateTrayTooltip();
@@ -207,6 +227,17 @@ namespace sdr::app
 
 
     void QueueBrightnessWrite(int percent, BYTE finalValue)
+    {
+        percent = std::clamp(percent, 0, 100);
+        QueueBrightnessLevelWrite(
+            percent,
+            SdrDisplayService::PercentToWhiteLevel(percent),
+            finalValue);
+    }
+
+
+    // 按任意白点值入队（亮度渐变时逐帧写入中间白点，HDR 内容也能同步平滑变化）。
+    void QueueBrightnessLevelWrite(int percent, UINT32 whiteLevel, BYTE finalValue)
     {
         if (!g.hasHdr || g.currentDisplay < 0 ||
             static_cast<size_t>(g.currentDisplay) >= g.displays.size())
@@ -220,10 +251,145 @@ namespace sdr::app
             g.writerDisplay = display;
             g.writerPercent = std::clamp(percent, 0, 100);
             g.writerLastQueuedPercent = g.writerPercent;
+            g.writerWhiteLevel = std::clamp<UINT32>(whiteLevel, 1000, 6000);
             g.writerFinalValue = finalValue;
             g.writerHasWork = true;
         }
         g.writerCv.notify_one();
+    }
+
+
+    // 亮度渐变：按显示器刷新率（DwmFlush 驱动的 UI 帧线程）对浮点视觉进度做指数收敛，
+    // 位置连续、单调且无过冲；同时以 1 单位精度更新系统白点（约 0.08 nit），
+    // 全程不写 Gamma/LUT，避免色带与闪烁。
+    constexpr double kBrightnessFadeTauSeconds = 0.070;
+    constexpr float kBrightnessFadeSettleEpsilon = 0.02f;
+    constexpr double kBrightnessFadeMaxFrameSeconds = 0.05;
+
+
+    void CompleteBrightnessFade()
+    {
+        if (!g.brightnessFadeActive)
+        {
+            return;
+        }
+        g.brightnessFadeActive = false;
+        const bool fromDrag = g.brightnessFadeFromDrag;
+        g.brightnessFadeFromDrag = false;
+        const int target = std::clamp(g.brightnessFadeTargetPercent, 0, 100);
+        g.brightnessVisualPercent = static_cast<float>(target);
+        // 拖拽结束后的落定保持圆球停在鼠标位置，不让圆球回跳再滑到整数档位。
+        if (!fromDrag)
+        {
+            g.sliderVisualPercent = static_cast<float>(target);
+        }
+        g.percent = target;
+        g.whiteLevel = SdrDisplayService::PercentToWhiteLevel(target);
+        const bool liveBoosted = ApplyLiveBoost(g.brightnessVisualPercent);
+        QueueBrightnessWrite(target, liveBoosted ? 0 : 1);
+        UpdateTrayTooltip();
+        InvalidateUi();
+    }
+
+
+    void CancelBrightnessFade()
+    {
+        if (g.brightnessFadeActive)
+        {
+            CompleteBrightnessFade();
+        }
+    }
+
+
+    void SetBrightnessFade(bool enabled)
+    {
+        if (g.brightnessFade == enabled)
+        {
+            return;
+        }
+        g.brightnessFade = enabled;
+        WriteDword(
+            L"Software\\SdrBrightnessTray",
+            L"BrightnessFade",
+            enabled ? 1u : 0u);
+        if (!enabled)
+        {
+            // 关闭开关时立即落定当前动画到目标值。
+            CancelBrightnessFade();
+        }
+    }
+
+
+    void StepBrightnessFade(double now)
+    {
+        if (!g.brightnessFadeActive)
+        {
+            return;
+        }
+        double dt = now - g.brightnessFadeLastTime;
+        g.brightnessFadeLastTime = now;
+        if (!(dt > 0.0))
+        {
+            dt = 0.0;
+        }
+        // 长时间卡顿后不跨大步，宁可变慢也不让亮度出现可见跳变。
+        dt = std::min(dt, kBrightnessFadeMaxFrameSeconds);
+
+        const float target = static_cast<float>(
+            std::clamp(g.brightnessFadeTargetPercent, 0, 100));
+        const float current = std::clamp(g.brightnessVisualPercent, 0.0f, 100.0f);
+        const float remaining = target - current;
+        if (std::fabs(remaining) <= kBrightnessFadeSettleEpsilon)
+        {
+            CompleteBrightnessFade();
+            return;
+        }
+
+        const double factor = std::exp(-dt / kBrightnessFadeTauSeconds);
+        const float next = static_cast<float>(target - remaining * factor);
+        if (std::fabs(target - next) <= kBrightnessFadeSettleEpsilon)
+        {
+            CompleteBrightnessFade();
+            return;
+        }
+
+        g.brightnessVisualPercent = std::clamp(next, 0.0f, 100.0f);
+        // 非拖拽触发时圆球跟着亮度一起平滑滑动；拖拽时圆球始终跟手。
+        if (!g.brightnessFadeFromDrag)
+        {
+            g.sliderVisualPercent = g.brightnessVisualPercent;
+        }
+        if (!ApplyLiveBoost(g.brightnessVisualPercent))
+        {
+            // 运行时 Boost 失效：退回一次性系统写入，保证亮度最终正确。
+            g.brightnessFadeActive = false;
+            const bool fromDrag = g.brightnessFadeFromDrag;
+            g.brightnessFadeFromDrag = false;
+            const int targetPercent = std::clamp(g.brightnessFadeTargetPercent, 0, 100);
+            g.brightnessVisualPercent = static_cast<float>(targetPercent);
+            if (!fromDrag)
+            {
+                g.sliderVisualPercent = static_cast<float>(targetPercent);
+            }
+            g.percent = targetPercent;
+            g.whiteLevel = SdrDisplayService::PercentToWhiteLevel(targetPercent);
+            QueueBrightnessWrite(targetPercent, 1);
+            UpdateTrayTooltip();
+            InvalidateUi();
+            return;
+        }
+
+        const UINT32 whiteLevel = static_cast<UINT32>(std::clamp<long>(
+            std::lround(1000.0 + static_cast<double>(g.brightnessVisualPercent) * 50.0),
+            1000,
+            6000));
+        g.whiteLevel = whiteLevel;
+        QueueBrightnessLevelWrite(
+            std::clamp<int>(
+                static_cast<int>(std::lround(g.brightnessVisualPercent)), 0, 100),
+            whiteLevel,
+            0);
+        InvalidateUi();
     }
 
 
@@ -235,15 +401,47 @@ namespace sdr::app
         }
 
         percent = std::clamp(percent, 0, 100);
-        g.sliderVisualPercent = static_cast<float>(percent);
-        const bool liveBoosted = ApplyLiveBoost(g.sliderVisualPercent);
-        if (percent != g.percent)
+        if (percent == g.percent)
         {
-            g.percent = percent;
-            g.whiteLevel = SdrDisplayService::PercentToWhiteLevel(percent);
-            g.settingError = false;
-            QueueBrightnessWrite(percent, liveBoosted ? 0 : 1);
+            if (!g.brightnessFadeActive)
+            {
+                if (updateTooltip)
+                {
+                    UpdateTrayTooltip();
+                }
+                InvalidateUi();
+            }
+            return;
         }
+
+        if (g.brightnessFade && g.dwmBoost && g.currentMonitor)
+        {
+            if (!g.brightnessFadeActive)
+            {
+                g.brightnessFadeActive = true;
+                g.brightnessFadeFromDrag = false;
+                g.brightnessFadeLastTime = NowSeconds();
+                // 由滚轮/快捷键触发时，圆球与画面亮度一起从当前实际亮度平滑滑动。
+                g.sliderVisualPercent = g.brightnessVisualPercent;
+            }
+            g.brightnessFadeTargetPercent = percent;
+            g.percent = percent;
+            g.settingError = false;
+            KickUiAnimations();
+            InvalidateUi();
+            return;
+        }
+
+        // 开关关闭或环境没有实时 Boost：保持原有即时切换。
+        g.brightnessFadeActive = false;
+        g.brightnessFadeFromDrag = false;
+        g.sliderVisualPercent = static_cast<float>(percent);
+        g.brightnessVisualPercent = static_cast<float>(percent);
+        g.whiteLevel = SdrDisplayService::PercentToWhiteLevel(percent);
+        const bool liveBoosted = ApplyLiveBoost(g.brightnessVisualPercent);
+        g.percent = percent;
+        g.settingError = false;
+        QueueBrightnessWrite(percent, liveBoosted ? 0 : 1);
 
         if (updateTooltip)
         {
@@ -261,6 +459,7 @@ namespace sdr::app
         {
             SdrDisplay display;
             int percent = 0;
+            UINT32 whiteLevel = 1000;
             BYTE finalValue = 1;
             bool guardOnly = false;
             {
@@ -279,6 +478,7 @@ namespace sdr::app
                 {
                     display = g.writerDisplay;
                     percent = g.writerPercent;
+                    whiteLevel = g.writerWhiteLevel;
                     finalValue = g.writerFinalValue;
                     g.writerHasWork = false;
                 }
@@ -295,14 +495,11 @@ namespace sdr::app
                 continue;
             }
 
-            int appliedPercent = percent;
-            UINT32 appliedWhiteLevel = SdrDisplayService::PercentToWhiteLevel(percent);
-            const bool applied = g.displayService.SetPercent(
+            UINT32 appliedWhiteLevel = whiteLevel;
+            const bool applied = g.displayService.SetWhiteLevel(
                 display,
-                percent,
-                appliedPercent,
+                whiteLevel,
                 appliedWhiteLevel,
-                false,
                 finalValue);
 
             if (g.window && !applied)
@@ -376,6 +573,8 @@ namespace sdr::app
         {
             return;
         }
+        // 同步前先落定正在进行的渐变，避免把动画中途的中间值同步给其它显示器。
+        CancelBrightnessFade();
 
         bool failed = false;
         for (size_t i = 0; i < g.displays.size(); ++i)
@@ -432,6 +631,8 @@ namespace sdr::app
             return;
         }
 
+        g.brightnessFadeActive = false;
+        g.brightnessFadeFromDrag = false;
         g.currentDisplay = index;
         UINT32 whiteLevel = 1000;
         int percent = 0;
@@ -448,8 +649,9 @@ namespace sdr::app
             g.settingError = true;
         }
         g.sliderVisualPercent = static_cast<float>(g.percent);
+        g.brightnessVisualPercent = static_cast<float>(g.percent);
         UpdateCurrentMonitor();
-        ApplyLiveBoost(g.sliderVisualPercent);
+        ApplyLiveBoost(g.brightnessVisualPercent);
 
         SaveSelectedDisplayKey(g.displays[index].devicePath);
         UpdateTrayTooltip();
@@ -550,6 +752,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     g.lutDither = ReadDword(
         L"Software\\SdrBrightnessTray",
         L"LutDither",
+        1) != 0;
+    g.brightnessFade = ReadDword(
+        L"Software\\SdrBrightnessTray",
+        L"BrightnessFade",
         1) != 0;
 
     HANDLE singleInstance = CreateMutexW(nullptr, FALSE, kMutexName);

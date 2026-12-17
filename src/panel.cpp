@@ -183,6 +183,10 @@ namespace sdr::app
         {
             return true;
         }
+        if (g.brightnessFadeActive)
+        {
+            return true;
+        }
         if (g.eyeSwitchAnimating)
         {
             return true;
@@ -354,7 +358,9 @@ namespace sdr::app
                 const double t = std::min(1.0, elapsedMs / kMonitorOpenAnimMs);
                 const double eased = 1.0 - std::pow(1.0 - t, 3.0);
                 const int offset = static_cast<int>(
-                    std::lround((1.0 - eased) * monitorPanel.slideFromOffset));
+                    std::lround(
+                        (1.0 - eased) * monitorPanel.slideFromOffset *
+                        monitorPanel.slideSign));
                 SetWindowPos(
                     monitorPanel.window,
                     HWND_TOPMOST,
@@ -390,6 +396,9 @@ namespace sdr::app
                 ApplyEyeCareRamp();
             }
         }
+
+        // 亮度渐变与显示刷新率同步逐帧推进。
+        StepBrightnessFade(now);
 
         g.uiFrameActive.store(HasActiveUiAnimations());
     }
@@ -675,7 +684,10 @@ namespace sdr::app
         }
 
         wchar_t percentText[16]{};
-        swprintf_s(percentText, L"%d", g.percent);
+        // 读数跟随圆球视觉进度平滑跳字；无渐变时与 g.percent 完全一致。
+        const int shownPercent = std::clamp(
+            static_cast<int>(std::lround(visualPercent)), 0, 100);
+        swprintf_s(percentText, L"%d", shownPercent);
         const int unitWidth = TextWidth(dc, g.fontCaption, L"%");
         RECT percentValueRect = layout.percent;
         percentValueRect.right -= unitWidth + Px(3);
@@ -1338,9 +1350,9 @@ namespace sdr::app
         const int width = target.right - target.left;
         const int height = target.bottom - target.top;
 
-        // 只做纵向位移，从底部向上滑出。
-        const int x = target.left;
-        const int y = target.bottom - height + offset;
+        // 沿任务栏所在边的法线方向滑入/滑出（底/顶为纵向，左/右为横向）。
+        const int x = target.left + g.flyoutSlide.x * offset;
+        const int y = target.top + g.flyoutSlide.y * offset;
         SetWindowPos(
             g.window,
             nullptr,
@@ -1534,6 +1546,82 @@ namespace sdr::app
     }
 
 
+    enum class TaskbarEdge
+    {
+        Bottom,
+        Top,
+        Left,
+        Right
+    };
+
+
+    // 判断任务栏所在边：优先用工作区相对显示器矩形的内缩量，自动隐藏等无内缩
+    // 情况退回托盘图标位置离哪条屏幕边最近。
+    TaskbarEdge DetectTaskbarEdge(HMONITOR monitor)
+    {
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(monitor, &info))
+        {
+            return TaskbarEdge::Bottom;
+        }
+
+        const int bottomInset = info.rcMonitor.bottom - info.rcWork.bottom;
+        const int topInset = info.rcWork.top - info.rcMonitor.top;
+        const int leftInset = info.rcWork.left - info.rcMonitor.left;
+        const int rightInset = info.rcMonitor.right - info.rcWork.right;
+        int bestInset = bottomInset;
+        TaskbarEdge edge = TaskbarEdge::Bottom;
+        if (topInset > bestInset)
+        {
+            bestInset = topInset;
+            edge = TaskbarEdge::Top;
+        }
+        if (leftInset > bestInset)
+        {
+            bestInset = leftInset;
+            edge = TaskbarEdge::Left;
+        }
+        if (rightInset > bestInset)
+        {
+            bestInset = rightInset;
+            edge = TaskbarEdge::Right;
+        }
+        if (bestInset >= 2)
+        {
+            return edge;
+        }
+
+        const RECT tray = GetTrayIconRect();
+        const int cx = (tray.left + tray.right) / 2;
+        const int cy = (tray.top + tray.bottom) / 2;
+        if (!PtInRect(&info.rcMonitor, POINT{cx, cy}))
+        {
+            return TaskbarEdge::Bottom;
+        }
+        const int distances[4] = {
+            static_cast<int>(info.rcMonitor.bottom) - cy, // bottom
+            cy - static_cast<int>(info.rcMonitor.top),    // top
+            cx - static_cast<int>(info.rcMonitor.left),   // left
+            static_cast<int>(info.rcMonitor.right) - cx   // right
+        };
+        int nearest = 0;
+        for (int i = 1; i < 4; ++i)
+        {
+            if (distances[i] < distances[nearest])
+            {
+                nearest = i;
+            }
+        }
+        static constexpr TaskbarEdge kEdges[4] = {
+            TaskbarEdge::Bottom,
+            TaskbarEdge::Top,
+            TaskbarEdge::Left,
+            TaskbarEdge::Right};
+        return kEdges[nearest];
+    }
+
+
     bool PrepareFlyout(bool refreshDisplays)
     {
         if (g.exitRequested)
@@ -1580,10 +1668,62 @@ namespace sdr::app
         const int height = Px(kWindowHeightDip);
         const int margin = Px(12);
         const int gap = Px(8);
-        int x = monitorInfo.rcWork.right - width - margin;
-        int y = monitorInfo.rcWork.bottom - height - gap;
-        x = std::max(static_cast<int>(monitorInfo.rcWork.left) + margin, x);
-        y = std::max(static_cast<int>(monitorInfo.rcWork.top) + margin, y);
+
+        // 按任务栏所在边把面板停靠到工作区对应角落，并让滑入方向与任务栏边缘垂直。
+        const TaskbarEdge edge = DetectTaskbarEdge(monitor);
+        const RECT trayRect = GetTrayIconRect();
+        const bool trayOnMonitor =
+            MonitorFromRect(&trayRect, MONITOR_DEFAULTTONEAREST) == monitor;
+        const int trayCenterX = (trayRect.left + trayRect.right) / 2;
+        const int trayCenterY = (trayRect.top + trayRect.bottom) / 2;
+        const int monitorCenterX =
+            (monitorInfo.rcMonitor.left + monitorInfo.rcMonitor.right) / 2;
+        const int monitorCenterY =
+            (monitorInfo.rcMonitor.top + monitorInfo.rcMonitor.bottom) / 2;
+
+        int x = 0;
+        int y = 0;
+        POINT slide{0, 1};
+        switch (edge)
+        {
+        case TaskbarEdge::Top:
+            x = (trayOnMonitor && trayCenterX < monitorCenterX)
+                    ? monitorInfo.rcWork.left + margin
+                    : monitorInfo.rcWork.right - width - margin;
+            y = monitorInfo.rcWork.top + gap;
+            slide = POINT{0, -1};
+            break;
+        case TaskbarEdge::Left:
+            x = monitorInfo.rcWork.left + gap;
+            y = (trayOnMonitor && trayCenterY < monitorCenterY)
+                    ? monitorInfo.rcWork.top + margin
+                    : monitorInfo.rcWork.bottom - height - margin;
+            slide = POINT{-1, 0};
+            break;
+        case TaskbarEdge::Right:
+            x = monitorInfo.rcWork.right - width - gap;
+            y = (trayOnMonitor && trayCenterY < monitorCenterY)
+                    ? monitorInfo.rcWork.top + margin
+                    : monitorInfo.rcWork.bottom - height - margin;
+            slide = POINT{1, 0};
+            break;
+        case TaskbarEdge::Bottom:
+        default:
+            x = (trayOnMonitor && trayCenterX < monitorCenterX)
+                    ? monitorInfo.rcWork.left + margin
+                    : monitorInfo.rcWork.right - width - margin;
+            y = monitorInfo.rcWork.bottom - height - gap;
+            slide = POINT{0, 1};
+            break;
+        }
+
+        const int minX = monitorInfo.rcWork.left + gap;
+        const int maxX = std::max(minX, static_cast<int>(monitorInfo.rcWork.right) - width - gap);
+        x = std::clamp(x, minX, maxX);
+        const int minY = monitorInfo.rcWork.top + gap;
+        const int maxY = std::max(minY, static_cast<int>(monitorInfo.rcWork.bottom) - height - gap);
+        y = std::clamp(y, minY, maxY);
+        g.flyoutSlide = slide;
 
         const bool wasVisible = IsWindowVisible(g.window) != FALSE;
         SetWindowPos(
@@ -1653,8 +1793,11 @@ namespace sdr::app
         int from = slide;
         if (wasVisible)
         {
-            // 收起动画中途被打断：从当前位置续上，别跳回起点。
-            from = std::clamp(static_cast<int>(before.top - target.top), 0, slide);
+            // 收起动画中途被打断：从当前位置沿滑入方向续上，别跳回起点。
+            const int distance =
+                static_cast<int>(before.left - target.left) * g.flyoutSlide.x +
+                static_cast<int>(before.top - target.top) * g.flyoutSlide.y;
+            from = std::clamp(distance, 0, slide);
         }
         if (!animate)
         {
@@ -1736,7 +1879,8 @@ namespace sdr::app
             g.dragPart = PartNone;
             if (brightnessDrag)
             {
-                if (g.writerLastQueuedPercent != g.percent)
+                if (!g.brightnessFadeActive &&
+                    g.writerLastQueuedPercent != g.percent)
                 {
                     QueueBrightnessWrite(g.percent, InteractiveCommitFinalValue());
                 }
@@ -1825,6 +1969,8 @@ namespace sdr::app
             g.dragPart = PartNone;
         }
         CommitPendingEyeCare();
+        g.brightnessFadeActive = false;
+        g.brightnessFadeFromDrag = false;
         if (g.hasHdr)
         {
             QueueBrightnessWrite(g.percent, InteractiveCommitFinalValue());
@@ -1901,17 +2047,49 @@ namespace sdr::app
             static_cast<float>(x - layout.track.left) * 100.0f / static_cast<float>(width);
         const int percent = std::clamp(static_cast<int>(std::lround(visualPercent)), 0, 100);
 
+        const bool useFade = g.brightnessFade && g.dwmBoost && g.currentMonitor;
+        if (!useFade)
+        {
+            // 渐变关闭或无实时 Boost 能力：圆球与亮度都即时跟手。
+            if (g.brightnessFadeActive)
+            {
+                CancelBrightnessFade();
+            }
+            g.brightnessFadeFromDrag = false;
+            g.sliderVisualPercent = visualPercent;
+            g.brightnessVisualPercent = visualPercent;
+            const bool liveBoosted = ApplyLiveBoost(visualPercent);
+            if (percent != g.percent)
+            {
+                g.percent = percent;
+                g.whiteLevel = SdrDisplayService::PercentToWhiteLevel(percent);
+                g.settingError = false;
+                QueueBrightnessWrite(percent, liveBoosted ? 0 : 1);
+            }
+            InvalidateUi();
+            return;
+        }
+
+        // 渐变开启：圆球直接跟手，画面亮度则交给同一平滑引擎缓慢追赶拖动目标，
+        // 拖动过程不再直接跳变亮度。
         g.sliderVisualPercent = visualPercent;
-        const bool liveBoosted = ApplyLiveBoost(visualPercent);
         if (percent != g.percent)
         {
-            g.percent = percent;
-            g.whiteLevel = SdrDisplayService::PercentToWhiteLevel(percent);
-            g.settingError = false;
-            if (!liveBoosted)
+            if (!g.brightnessFadeActive)
             {
-                QueueBrightnessWrite(percent, 1);
+                g.brightnessFadeActive = true;
+                g.brightnessFadeLastTime = NowSeconds();
             }
+            g.brightnessFadeFromDrag = true;
+            g.brightnessFadeTargetPercent = percent;
+            g.percent = percent;
+            g.settingError = false;
+            KickUiAnimations();
+        }
+        else if (g.brightnessFadeActive && g.dragging && g.dragPart == PartSlider)
+        {
+            // 已有渐变在跑时点在同一档位：也标记为拖拽态，避免圆球被渐变的浮点值拉走。
+            g.brightnessFadeFromDrag = true;
         }
 
         InvalidateUi();
@@ -2220,8 +2398,10 @@ namespace sdr::app
 
         if (dragPart == PartSlider)
         {
-            // 只在最终档位还没排队时才补写，避免与拖动中的实时写入重复触发白点重置。
-            if (g.writerLastQueuedPercent != g.percent)
+            // 渐变进行中由动画落定并提交精确目标；否则只在最终档位未排队时补写，
+            // 避免与拖动中的实时写入重复触发白点重置。
+            if (!g.brightnessFadeActive &&
+                g.writerLastQueuedPercent != g.percent)
             {
                 QueueBrightnessWrite(g.percent, InteractiveCommitFinalValue());
             }
@@ -2577,6 +2757,7 @@ namespace sdr::app
         case WM_DISPLAYCHANGE:
             CloseMonitorPanel();
             g.ddcService.InvalidateSession();
+            g.brightnessFadeActive = false;
             SetTimer(g.window, kProfileApplyTimerId, 3000, nullptr);
             RefreshDisplays();
             RefreshGammaDevices();

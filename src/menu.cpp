@@ -1105,6 +1105,11 @@ namespace sdr::app
                         ApplyEyeCareRamp();
                         item.checked = g.lutDither;
                     }
+                    else if (item.id == kMenuBrightnessFade)
+                    {
+                        SetBrightnessFade(!g.brightnessFade);
+                        item.checked = g.brightnessFade;
+                    }
                     else if (item.id == kMenuSync)
                     {
                         SyncAllDisplays();
@@ -1350,7 +1355,10 @@ namespace sdr::app
         DestroyMenuBuffers();
 
         const int slide = MenuDpi(6);
-        menu.slideFrom = preferAbove ? slide : -slide;
+        // 按菜单实际落在锚点的上方还是下方决定滑入方向：上方则从下方滑上，
+        // 下方（如顶部任务栏）则从上方滑下。
+        const bool placedBelow = menu.target.top >= anchor.bottom;
+        menu.slideFrom = placedBelow ? -slide : slide;
         if (!SystemAnimationsEnabled())
         {
             menu.slideFrom = 0;
@@ -1428,11 +1436,18 @@ namespace sdr::app
 
     RECT PanelMenuAnchor()
     {
-        RECT client{};
-        GetClientRect(g.window, &client);
-        POINT topRight{client.right, 0};
-        ClientToScreen(g.window, &topRight);
-        return RECT{topRight.x - 1, topRight.y, topRight.x, topRight.y + 1};
+        // 用整个面板矩形做锚点：空间不足回退到下方时，菜单会落在面板下方而不是盖住面板。
+        if (g.isOpen && g.flyoutRect.right > g.flyoutRect.left &&
+            g.flyoutRect.bottom > g.flyoutRect.top)
+        {
+            return g.flyoutRect;
+        }
+        RECT windowRect{};
+        if (GetWindowRect(g.window, &windowRect))
+        {
+            return windowRect;
+        }
+        return RECT{0, 0, 1, 1};
     }
 
 
@@ -1568,6 +1583,15 @@ namespace sdr::app
             g.lutDither,
             0,
             false});
+        items.push_back(MenuItem{
+            MenuItem::Kind::Action,
+            kMenuBrightnessFade,
+            L"亮度渐变",
+            L"\xE706",
+            true,
+            g.brightnessFade,
+            0,
+            false});
         items.push_back(MenuItem{MenuItem::Kind::Separator});
         items.push_back(MenuItem{MenuItem::Kind::Info, 0, L"面板背景"});
         items.push_back(MenuItem{
@@ -1637,6 +1661,9 @@ namespace sdr::app
             // 立即按新设置重算一次暖色 Ramp（ApplyEyeCareRamp 始终从原始底色重建）。
             CancelEyeCareFade();
             ApplyEyeCareRamp();
+            break;
+        case kMenuBrightnessFade:
+            SetBrightnessFade(!g.brightnessFade);
             break;
         case kMenuDisplaySettings:
             OpenDisplaySettings();

@@ -148,6 +148,7 @@ namespace sdr::app
     constexpr int kMenuToneLight = 1008;
 
     constexpr int kMenuMonitorControl = 1009;
+    constexpr int kMenuBrightnessFade = 1010;
 
     constexpr int kMenuDisplayBase = 2000;
 
@@ -267,6 +268,14 @@ namespace sdr::app
         int percent = 0;
         UINT32 whiteLevel = 1000;
         float sliderVisualPercent = 0.0f;
+        // 实际画面亮度的浮点进度；拖动时圆球跟手，而画面亮度用它平滑追赶。
+        float brightnessVisualPercent = 0.0f;
+        // 亮度平滑渐变（可选开关）：用 DwmBoost 按显示帧逐帧插值，无 Gamma/LUT 阶跃。
+        bool brightnessFade = true;
+        bool brightnessFadeActive = false;
+        bool brightnessFadeFromDrag = false;
+        double brightnessFadeLastTime = 0.0;
+        int brightnessFadeTargetPercent = 0;
         bool hasHdr = false;
         bool isOpen = false;
         bool exitRequested = false;
@@ -352,6 +361,8 @@ namespace sdr::app
         std::vector<AppliedRamp> appliedRamps;
         std::mutex rampMutex;
         POINT showAnchor{};
+        // 主面板滑入方向（单位向量）：+y 底部任务栏向上滑，-y 顶部向下滑，-x 左侧向右滑，+x 右侧向左滑。
+        POINT flyoutSlide{0, 1};
         ULONGLONG lastTrayActivation = 0;
         std::wstring trayTooltip;
 
@@ -401,6 +412,7 @@ namespace sdr::app
         SdrDisplay writerDisplay;
         int writerPercent = 0;
         int writerLastQueuedPercent = -1;
+        UINT32 writerWhiteLevel = 1000;
         BYTE writerFinalValue = 1;
 
         HDC bufferDc = nullptr;
@@ -634,6 +646,7 @@ namespace sdr::app
         bool keyboardNav = false;
         bool sliding = false;
         int slideFromOffset = 0;
+        int slideSign = 1;
         double slideStart = 0.0;
         RECT slideTarget{};
         std::wstring status;
@@ -788,7 +801,11 @@ namespace sdr::app
     void InitializeLiveBoost();
     void RefreshDisplays();
     void QueueBrightnessWrite(int percent, BYTE finalValue);
+    void QueueBrightnessLevelWrite(int percent, UINT32 whiteLevel, BYTE finalValue);
     BYTE InteractiveCommitFinalValue();
+    void SetBrightnessFade(bool enabled);
+    void StepBrightnessFade(double now);
+    void CancelBrightnessFade();
     void SetInteractivePercent(int percent, bool updateTooltip);
     bool DisableSystemNightLight();
     void BuildWarmRamp(const WORD* base, double level, WORD ramp[3][256]);

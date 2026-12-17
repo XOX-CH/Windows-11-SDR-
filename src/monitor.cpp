@@ -1368,13 +1368,16 @@ namespace sdr::app
         const int slide = animate ? Mp(10) : 0;
         monitorPanel.slideTarget = monitorPanel.target;
         monitorPanel.slideFromOffset = slide;
+        // 菜单落在锚点下方（如顶部任务栏）时从上方滑下，否则从下方滑上。
+        monitorPanel.slideSign =
+            monitorPanel.target.top >= static_cast<int>(anchor.bottom) ? -1 : 1;
         monitorPanel.slideStart = NowSeconds();
         monitorPanel.sliding = animate;
         SetWindowPos(
             monitorPanel.window,
             HWND_TOPMOST,
             monitorPanel.target.left,
-            monitorPanel.target.top + slide,
+            monitorPanel.target.top + slide * monitorPanel.slideSign,
             monitorPanel.width,
             monitorPanel.height,
             SWP_NOACTIVATE);
