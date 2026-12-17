@@ -488,7 +488,11 @@ namespace sdr::app
             std::lround(static_cast<float>(onCenter - offCenter) * t));
 
         const COLORREF offKnob = BlendColor(g.textPrimary, g.surface, 35);
-        const COLORREF knobColor = BlendColor(offKnob, RGB(255, 255, 255), tPercent);
+        // 白色 / 浅灰强调色上白色圆点会与轨道融在一起，按对比度自动改用深色圆点。
+        const COLORREF onKnob = ColorContrast(RGB(255, 255, 255), trackColor) >= 2.2
+            ? RGB(255, 255, 255)
+            : RGB(24, 24, 24);
+        const COLORREF knobColor = BlendColor(offKnob, onKnob, tPercent);
         CircleFillAA(dc, centerX, centerY, knobRadius, UiColor(knobColor, maskMode));
     }
 

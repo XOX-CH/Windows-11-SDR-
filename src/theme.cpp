@@ -226,12 +226,45 @@ namespace sdr::app
 
     void RefreshAccentRoles()
     {
-        g.accentSoft = AccentFillColor(g.accent, g.surface, g.lightTheme);
+        const int chroma = std::max({GetRValue(g.accent), GetGValue(g.accent), GetBValue(g.accent)}) -
+                           std::min({GetRValue(g.accent), GetGValue(g.accent), GetBValue(g.accent)});
+        if (chroma < 20)
+        {
+            // 中性强调色（灰 / 黑 / 白）：没有色相帮助区分，填充轨取更浅一档、
+            // 未填充轨压暗一点，保证进度段与剩余段仍能看出差别。
+            g.accentSoft = g.lightTheme
+                ? BlendColor(g.surface, g.accent, 14)
+                : AccentFillColor(g.accent, g.surface, false);
+            g.sliderTrack = g.lightTheme ? RGB(184, 184, 184) : RGB(72, 72, 72);
+        }
+        else
+        {
+            g.accentSoft = AccentFillColor(g.accent, g.surface, g.lightTheme);
+            g.sliderTrack = g.lightTheme ? RGB(196, 196, 196) : RGB(72, 72, 72);
+        }
         g.accentHover = g.lightTheme
             ? BlendColor(g.accent, RGB(0, 0, 0), 12)
             : BlendColor(g.accent, RGB(255, 255, 255), 14);
         g.accentText = ContrastTextColor(g.accent);
-        g.sliderTrack = g.lightTheme ? RGB(196, 196, 196) : RGB(72, 72, 72);
+    }
+
+
+    COLORREF EnsureAccentContrast(COLORREF color, COLORREF surface, bool lightTheme)
+    {
+        if (ColorContrast(color, surface) >= 4.5)
+        {
+            return color;
+        }
+        const COLORREF target = lightTheme ? RGB(0, 0, 0) : RGB(255, 255, 255);
+        for (int percent = 1; percent <= 100; ++percent)
+        {
+            const COLORREF candidate = BlendColor(color, target, percent);
+            if (ColorContrast(candidate, surface) >= 4.5)
+            {
+                return candidate;
+            }
+        }
+        return target;
     }
 
 
@@ -245,57 +278,81 @@ namespace sdr::app
         }
 
         // AccentPalette 前 7 项是系统强调色的明暗梯度（第 8 项为互补色）。
-        // 优先选择满足 WCAG AA（>= 4.5:1）且最接近底色的那一档：
-        // 既保留系统强调色色相，又不会在面板底色上过亮/过暗。
+        // 注意：系统的灰 / 黑 / 白强调色调色板 chroma 为 0，不能按“无色度”过滤掉，
+        // 否则会全部落空并错误回退到默认蓝色。
         constexpr int kGradientSlots = 7;
-        COLORREF best = 0;
-        double bestContrast = 0.0;
+        bool hasChroma = false;
+        COLORREF chromaticBest = 0;
+        double chromaticBestContrast = 0.0;
+        COLORREF chromaticFallback = 0;
+        double chromaticHighest = 0.0;
+        COLORREF neutralLightest = 0;
+        COLORREF neutralDarkest = 0;
         for (int index = 0; index < kGradientSlots; ++index)
         {
             const BYTE* entry = palette.data() + index * 4;
             const COLORREF color = RGB(entry[0], entry[1], entry[2]);
             const int maximum = std::max({GetRValue(color), GetGValue(color), GetBValue(color)});
             const int minimum = std::min({GetRValue(color), GetGValue(color), GetBValue(color)});
-            if (maximum - minimum < 20)
+            if (maximum - minimum >= 20)
             {
-                continue;
+                hasChroma = true;
+                const double contrast = ColorContrast(color, surface);
+                if (contrast >= 4.5 && (chromaticBest == 0 || contrast < chromaticBestContrast))
+                {
+                    chromaticBest = color;
+                    chromaticBestContrast = contrast;
+                }
+                if (contrast > chromaticHighest)
+                {
+                    chromaticHighest = contrast;
+                    chromaticFallback = color;
+                }
             }
-            const double contrast = ColorContrast(color, surface);
-            if (contrast < 4.5)
+            if (index == 0)
             {
-                continue;
+                neutralLightest = color;
             }
-            if (best == 0 || contrast < bestContrast)
-            {
-                best = color;
-                bestContrast = contrast;
-            }
-        }
-        if (best != 0)
-        {
-            return best;
+            neutralDarkest = color;
         }
 
-        // 没有达到 AA 的候选时，退而选择对比度最高的有色项。
-        double highest = 0.0;
-        for (int index = 0; index < kGradientSlots; ++index)
+        if (hasChroma)
         {
-            const BYTE* entry = palette.data() + index * 4;
-            const COLORREF color = RGB(entry[0], entry[1], entry[2]);
-            const int maximum = std::max({GetRValue(color), GetGValue(color), GetBValue(color)});
-            const int minimum = std::min({GetRValue(color), GetGValue(color), GetBValue(color)});
+            if (chromaticBest != 0)
+            {
+                return chromaticBest;
+            }
+            if (chromaticFallback != 0)
+            {
+                return chromaticFallback;
+            }
+            return fallback;
+        }
+
+        // 中性强调色：优先采用系统记录的 AccentColorMenu（保留实际的灰 / 黑 / 白），
+        // 再按当前面板底色把对比度补到 AA（>= 4.5:1），绝不替换成默认蓝色。
+        bool hasNeutral = false;
+        COLORREF neutral = 0;
+        const DWORD menuValue = ReadDword(
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+            L"AccentColorMenu",
+            0xFFFFFFFFu);
+        if (menuValue != 0xFFFFFFFFu)
+        {
+            const COLORREF menuColor = static_cast<COLORREF>(menuValue & 0x00FFFFFFu);
+            const int maximum = std::max({GetRValue(menuColor), GetGValue(menuColor), GetBValue(menuColor)});
+            const int minimum = std::min({GetRValue(menuColor), GetGValue(menuColor), GetBValue(menuColor)});
             if (maximum - minimum < 20)
             {
-                continue;
-            }
-            const double contrast = ColorContrast(color, surface);
-            if (contrast > highest)
-            {
-                highest = contrast;
-                best = color;
+                neutral = menuColor;
+                hasNeutral = true;
             }
         }
-        return best != 0 ? best : fallback;
+        if (!hasNeutral)
+        {
+            neutral = lightTheme ? neutralDarkest : neutralLightest;
+        }
+        return EnsureAccentContrast(neutral, surface, lightTheme);
     }
 
 

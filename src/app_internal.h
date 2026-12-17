@@ -913,4 +913,5 @@ namespace sdr::app
     void StartUiFrameThread();
     void StopUiFrameThread();
     COLORREF ContrastTextColor(COLORREF background);
+    double ColorContrast(COLORREF a, COLORREF b);
 }
